@@ -21,6 +21,15 @@
   `crash.timestamp` and `crash.started_at` on `app_crash` were local times
   without a zone (`2026-12-17T18:30:00.000`), which read as UTC downstream
   and moved the crash by the device's UTC offset. They now end in `Z`.
+  The Android JVM crash report's `crash.timestamp` had the same problem
+  (local time with a `Z`) and is now UTC too.
+- **A native crash is no longer also counted as an unclean exit.** When the
+  previous session died in the foreground, an `app_crash` was sent for it
+  even when a native crash, exit record or MetricKit report of the same
+  death was sent too, so the crash counted twice. The crash reports are now
+  read first, and the `app_crash` is skipped when one of them is from the
+  time that session started on. An exit with no report (an OOM or watchdog
+  kill the OS didn't record) still sends `app_crash`.
 
 ## 0.5.0
 

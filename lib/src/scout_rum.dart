@@ -874,6 +874,9 @@ class ScoutFlutter {
   static Future<void> _runCrashChecks() async {
     _crashChecksPending = false;
     // Crash detection — check previous session before writing new marker.
+    // The native crash reports are read first: a death one of them reports
+    // must not also be counted as the previous session's unclean exit.
+    final drained = _delegating ? null : await _collectCrashReports();
     try {
       final previousCrash =
           _delegating ? null : await _crashDetector?.checkPreviousCrash();
@@ -906,25 +909,31 @@ class ScoutFlutter {
 
         // Use the CRASHED session's ID and timestamp, not the new session.
         final crashTime = previousCrash.lastActiveAt ?? previousCrash.startedAt;
-        _emitSpan('app_crash', {
-          'session.id': previousCrash.sessionId,
-          'session.start_time':
-              previousCrash.startedAt.toUtc().toIso8601String(),
-          'crash.previous_session_id': previousCrash.sessionId,
-          'crash.started_at': previousCrash.startedAt.toUtc().toIso8601String(),
-          'crash.timestamp': crashTime.toUtc().toIso8601String(),
-          'crash.status': previousCrash.status,
-          if (previousCrash.lastScreen != null)
-            'crash.last_screen': previousCrash.lastScreen!,
-          if (lastErrorType != null) 'error.type': lastErrorType,
-          if (lastErrorMessage != null) 'error.message': lastErrorMessage,
-          if (previousCrash.breadcrumbs != null)
-            'breadcrumbs': previousCrash.breadcrumbs!,
-          ..._userAttributes,
-          ..._sessionAttributes,
-          if (_connectivityType != 'unknown')
-            'network.connection.type': _connectivityType,
-        });
+        // A native crash, exit record or MetricKit report of that death is
+        // sent below; this would count it twice. An exit with no report (an
+        // OOM or watchdog kill the OS didn't record) is still sent.
+        if (!crashReportsCoverDeath(previousCrash, drained ?? const [])) {
+          _emitSpan('app_crash', {
+            'session.id': previousCrash.sessionId,
+            'session.start_time':
+                previousCrash.startedAt.toUtc().toIso8601String(),
+            'crash.previous_session_id': previousCrash.sessionId,
+            'crash.started_at':
+                previousCrash.startedAt.toUtc().toIso8601String(),
+            'crash.timestamp': crashTime.toUtc().toIso8601String(),
+            'crash.status': previousCrash.status,
+            if (previousCrash.lastScreen != null)
+              'crash.last_screen': previousCrash.lastScreen!,
+            if (lastErrorType != null) 'error.type': lastErrorType,
+            if (lastErrorMessage != null) 'error.message': lastErrorMessage,
+            if (previousCrash.breadcrumbs != null)
+              'breadcrumbs': previousCrash.breadcrumbs!,
+            ..._userAttributes,
+            ..._sessionAttributes,
+            if (_connectivityType != 'unknown')
+              'network.connection.type': _connectivityType,
+          });
+        }
       }
       final sm = _sessionManager;
       if (_enabled && sm != null) {
@@ -943,7 +952,7 @@ class ScoutFlutter {
     // All three feed the same `native_crash` span shape so the
     // backend doesn't need to branch on source.
     if (!_delegating) {
-      await _drainCrashReports();
+      await _emitCrashReports(drained ?? const []);
     } else {
       await _discardDelegatedCrashReports();
     }
@@ -1792,8 +1801,49 @@ class ScoutFlutter {
     } catch (_) {}
   }
 
-  static Future<void> _drainCrashReports() async {
-    final drainStart = DateTime.now().toUtc();
+  /// True when one of the [drained] crash reports (see
+  /// [_collectCrashReports]) is of the death that ended [previous]: one from
+  /// the moment it started on. A report without a time counts only when it
+  /// comes from the in-process crash reporter (the first list), whose files
+  /// the crashing process itself writes.
+  @visibleForTesting
+  static bool crashReportsCoverDeath(
+    CrashReport previous,
+    List<List<Map<String, dynamic>>> drained,
+  ) {
+    final from = previous.startedAt.millisecondsSinceEpoch - _deathMatchSlackMs;
+    for (var i = 0; i < drained.length; i++) {
+      for (final report in drained[i]) {
+        final at = crashReportMillis(report);
+        if (at == null ? i == 0 : at >= from) return true;
+      }
+    }
+    return false;
+  }
+
+  static const _deathMatchSlackMs = 1000;
+
+  /// When the reported death happened, epoch ms; null when the report
+  /// doesn't say.
+  @visibleForTesting
+  static int? crashReportMillis(Map<String, dynamic> report) {
+    final death = report['crash_death_timestamp_ms'];
+    if (death is int && death > 0) return death;
+    final ts = report['crash_timestamp'];
+    if (ts is String && ts.isNotEmpty) {
+      return DateTime.tryParse(ts)?.millisecondsSinceEpoch;
+    }
+    if (ts is num && ts > 0) {
+      // Seconds or milliseconds since the epoch.
+      return ts > 1e11 ? ts.toInt() : (ts * 1000).toInt();
+    }
+    return null;
+  }
+
+  /// Reads every native-side crash pipeline (see [_runCrashChecks]), one list
+  /// per source, the in-process reporter's first. Exit-info records are
+  /// filtered and its watermark advanced here.
+  static Future<List<List<Map<String, dynamic>>>> _collectCrashReports() async {
     final sources = <Future<List<Map<String, dynamic>>>>[
       ScoutPlatformChannel.getNativeCrashReports(),
       ScoutPlatformChannel.getMetricKitReports(),
@@ -1823,6 +1873,14 @@ class ScoutFlutter {
       await _writeExitInfoWatermark(newWatermark);
     }
     results.add(exitInfoNew);
+    return results;
+  }
+
+  /// Sends what [_collectCrashReports] read as `native_crash` spans.
+  static Future<void> _emitCrashReports(
+    List<List<Map<String, dynamic>>> results,
+  ) async {
+    final drainStart = DateTime.now().toUtc();
     final totalReports = results.fold<int>(0, (sum, list) => sum + list.length);
     if (totalReports > 0 && _previousSessionBreadcrumbs == null) {
       _previousSessionBreadcrumbs =
