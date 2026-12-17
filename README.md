@@ -20,7 +20,7 @@ Zero-config OpenTelemetry RUM (Real User Monitoring) for Flutter. One package, o
 | Device info | Resource attributes | Model, manufacturer, battery level, battery discharge rate, orientation, connectivity |
 | App startup | `app_startup` | Cold start (OS process start → first frame) and warm start (resume → next frame); `app_startup.duration` seconds, `app_startup.duration_ms` milliseconds |
 | Long tasks | `long_task` | Main isolate jank detection (configurable threshold) |
-| ANR | `anr` | Native watchdog detects unresponsive main thread; captures full thread dump and breadcrumbs |
+| ANR | `anr` | Native watchdog detects unresponsive main thread; captures the main-thread stack and breadcrumbs (Android 11+ also reports the OS ANR record with all threads) |
 | Frame metrics | `flutter.frame.build_time`, `flutter.frame.raster_time` | Per-frame build and raster histograms — opt-in via `enableFrameMetrics` (default off; records every frame, one stream per screen) |
 | Frozen frames | `frozen_frame` | Frames exceeding 700ms |
 | Memory | `flutter.memory.usage` | Native memory gauge — opt-in via `enableMemoryMetrics` (default off; polled every `vitalsCollectionIntervalSeconds`, default 60s) |
