@@ -24,10 +24,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * process was paused (a debugger, the cached-apps freezer, an overloaded
  * host) and the main thread had no chance to answer either. The main thread
  * then gets [recoveryWindowMs] to answer before the raw pending time is
- * judged again, once per ping (under steady starvation every sleep
- * oversleeps, and a window each time would never judge the hang); judging at once made a healthy app report an ANR right after
- * it resumed. A main thread still stuck after the window is reported, with
- * the pause counted, as scout-ios and scout-react do.
+ * judged again, without the pause, once per ping (under steady starvation
+ * every sleep oversleeps, and a window each time would never judge the hang); judging at once made a healthy app report an ANR right after
+ * it resumed. A main thread still stuck after the window is reported, as
+ * scout-android does, with the first pause taken out of its length.
  *
  * [poster], [nanoClock] and [sleeper] are injectable for JVM tests; production uses the
  * main looper and System.nanoTime.
@@ -60,6 +60,8 @@ class AnrWatchdog(
                 // Once per ping: under steady starvation every poll oversleeps,
                 // and re-granting the window each time would never judge it.
                 var graceGiven = false
+                // That oversleep: the pause, taken out of the pending time.
+                var pausedNs = 0L
                 poster { responded.set(true) }
 
                 var fired = false
@@ -75,10 +77,11 @@ class AnrWatchdog(
                     // to answer the ping before it is judged.
                     if (overshootMs > overshootToleranceMs && !graceGiven) {
                         graceGiven = true
+                        pausedNs = overshootMs * 1_000_000
                         judgeFromNs = nowNs + recoveryWindowMs * 1_000_000
                     }
                     if (fired || responded.get() || nowNs < judgeFromNs) continue
-                    val pendingMs = (nowNs - postedAtNs) / 1_000_000
+                    val pendingMs = (nowNs - postedAtNs - pausedNs) / 1_000_000
                     if (pendingMs >= thresholdMs) {
                         fired = true
                         onAnrDetected(pendingMs)
