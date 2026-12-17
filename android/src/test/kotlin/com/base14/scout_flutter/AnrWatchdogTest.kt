@@ -70,6 +70,7 @@ class AnrWatchdogTest {
             tickMs = 10L,
             idleGapMs = 10L,
             overshootToleranceMs = 100L,
+            recoveryWindowMs = 100L,
             nanoClock = { System.nanoTime() + clockOffsetNs.get() },
         )
         watchdog!!.start()
@@ -168,6 +169,26 @@ class AnrWatchdogTest {
         Thread.sleep(500)
 
         assertEquals("the pause must not count as a hang", 0, count.get())
+    }
+
+    @Test
+    fun aHangThroughAPauseIsReportedOnceTheWindowHasPassed() {
+        // The main thread is stuck before, through and after the pause: a real hang, whose
+        // watchdog was starved. It must not be hidden.
+        val reported = AtomicLong(0)
+        val latch = CountDownLatch(1)
+        startWatchdog(400) { d ->
+            reported.set(d)
+            latch.countDown()
+        }
+
+        Thread.sleep(50)
+        blockMainFor(1_500)
+        Thread.sleep(50)
+        clockOffsetNs.addAndGet(10_000_000_000L)
+
+        assertTrue(latch.await(2, TimeUnit.SECONDS))
+        assertTrue("the raw pending time, pause included (${reported.get()})", reported.get() >= 10_000)
     }
 
     @Test
