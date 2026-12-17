@@ -24,11 +24,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * process was paused (a debugger, the cached-apps freezer, an overloaded
  * host) and the main thread had no chance to answer either. The main thread
  * then gets [recoveryWindowMs] to answer before the raw pending time is
- * judged again; judging at once made a healthy app report an ANR right after
+ * judged again, once per ping (under steady starvation every sleep
+ * oversleeps, and a window each time would never judge the hang); judging at once made a healthy app report an ANR right after
  * it resumed. A main thread still stuck after the window is reported, with
  * the pause counted, as scout-ios and scout-react do.
  *
- * [poster] and [nanoClock] are injectable for JVM tests; production uses the
+ * [poster], [nanoClock] and [sleeper] are injectable for JVM tests; production uses the
  * main looper and System.nanoTime.
  */
 class AnrWatchdog(
@@ -40,6 +41,7 @@ class AnrWatchdog(
     private val overshootToleranceMs: Long = 1_000L,
     private val recoveryWindowMs: Long = 1_000L,
     private val nanoClock: () -> Long = System::nanoTime,
+    private val sleeper: (Long) -> Unit = Thread::sleep,
 ) {
     private var watchdogThread: Thread? = null
     @Volatile private var running = false
@@ -55,6 +57,9 @@ class AnrWatchdog(
                 val responded = AtomicBoolean(false)
                 val postedAtNs = nanoClock()
                 var judgeFromNs = Long.MIN_VALUE
+                // Once per ping: under steady starvation every poll oversleeps,
+                // and re-granting the window each time would never judge it.
+                var graceGiven = false
                 poster { responded.set(true) }
 
                 var fired = false
@@ -68,9 +73,12 @@ class AnrWatchdog(
                     val overshootMs = (nowNs - sleptFromNs) / 1_000_000 - tickMs
                     // The process was paused: the main thread gets a window
                     // to answer the ping before it is judged.
-                    if (overshootMs > overshootToleranceMs) judgeFromNs = nowNs + recoveryWindowMs * 1_000_000
-                    if (fired || responded.get() || nanoClock() < judgeFromNs) continue
-                    val pendingMs = (nanoClock() - postedAtNs) / 1_000_000
+                    if (overshootMs > overshootToleranceMs && !graceGiven) {
+                        graceGiven = true
+                        judgeFromNs = nowNs + recoveryWindowMs * 1_000_000
+                    }
+                    if (fired || responded.get() || nowNs < judgeFromNs) continue
+                    val pendingMs = (nowNs - postedAtNs) / 1_000_000
                     if (pendingMs >= thresholdMs) {
                         fired = true
                         onAnrDetected(pendingMs)
@@ -94,7 +102,7 @@ class AnrWatchdog(
 
     private fun sleepQuietly(ms: Long): Boolean =
         try {
-            Thread.sleep(ms)
+            sleeper(ms)
             true
         } catch (e: InterruptedException) {
             false
