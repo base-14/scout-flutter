@@ -911,8 +911,8 @@ class ScoutFlutter {
           'session.start_time':
               previousCrash.startedAt.toUtc().toIso8601String(),
           'crash.previous_session_id': previousCrash.sessionId,
-          'crash.started_at': previousCrash.startedAt.toIso8601String(),
-          'crash.timestamp': crashTime.toIso8601String(),
+          'crash.started_at': previousCrash.startedAt.toUtc().toIso8601String(),
+          'crash.timestamp': crashTime.toUtc().toIso8601String(),
           'crash.status': previousCrash.status,
           if (previousCrash.lastScreen != null)
             'crash.last_screen': previousCrash.lastScreen!,

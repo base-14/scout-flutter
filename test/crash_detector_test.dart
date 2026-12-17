@@ -50,6 +50,23 @@ void main() {
       },
     );
 
+    test('crash times are UTC, so their ISO strings carry the zone', () async {
+      await detector.markSessionStarted(sessionId: 'sess-utc');
+
+      final report = await detector.checkPreviousCrash();
+      expect(report, isNotNull);
+      expect(report!.startedAt.isUtc, isTrue);
+      expect(report.startedAt.toIso8601String(), endsWith('Z'));
+      final lastActive = report.lastActiveAt;
+      if (lastActive != null) {
+        expect(lastActive.isUtc, isTrue);
+        expect(lastActive.toIso8601String(), endsWith('Z'));
+      }
+      // The same instant as the local reading the SDK used to send.
+      final ms = report.startedAt.millisecondsSinceEpoch;
+      expect(DateTime.fromMillisecondsSinceEpoch(ms).toUtc(), report.startedAt);
+    });
+
     test('started marker returns crash report with breadcrumbs', () async {
       await detector.markSessionStarted(sessionId: 'sess-2');
       await detector.persistBreadcrumbs('[{"type":"error","message":"boom"}]');
