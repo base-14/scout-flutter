@@ -50,12 +50,15 @@ class CrashDetector {
       final lastActiveMs = data['last_active_at'] as int?;
       final report = CrashReport(
         sessionId: data['session_id'] as String? ?? 'unknown',
+        // UTC, so their ISO strings carry a zone: a local time without one
+        // reads as UTC downstream and shifts the crash by the device's offset.
         startedAt: DateTime.fromMillisecondsSinceEpoch(
           data['started_at'] as int? ?? 0,
+          isUtc: true,
         ),
         lastActiveAt:
             lastActiveMs != null
-                ? DateTime.fromMillisecondsSinceEpoch(lastActiveMs)
+                ? DateTime.fromMillisecondsSinceEpoch(lastActiveMs, isUtc: true)
                 : null,
         lastScreen: data['last_screen'] as String?,
         status: status ?? 'unknown',
