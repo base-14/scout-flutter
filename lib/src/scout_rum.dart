@@ -912,7 +912,11 @@ class ScoutFlutter {
         // A native crash, exit record or MetricKit report of that death is
         // sent below; this would count it twice. An exit with no report (an
         // OOM or watchdog kill the OS didn't record) is still sent.
-        if (!crashReportsCoverDeath(previousCrash, drained ?? const [])) {
+        if (!crashReportsCoverDeath(
+          previousCrash,
+          drained ?? const [],
+          mainProcessName: await _mainProcessName(),
+        )) {
           _emitSpan('app_crash', {
             'session.id': previousCrash.sessionId,
             'session.start_time':
@@ -1805,15 +1809,27 @@ class ScoutFlutter {
   /// [_collectCrashReports]) is of the death that ended [previous]: one from
   /// the moment it started on. A report without a time counts only when it
   /// comes from the in-process crash reporter (the first list), whose files
-  /// the crashing process itself writes.
+  /// the crashing process itself writes. An exit record counts only when it
+  /// is the main process's ([mainProcessName], else a name without the `:`
+  /// of a secondary process): the session marker is the main process's, and
+  /// a `:remote` process dying says nothing about it.
   @visibleForTesting
   static bool crashReportsCoverDeath(
     CrashReport previous,
-    List<List<Map<String, dynamic>>> drained,
-  ) {
+    List<List<Map<String, dynamic>>> drained, {
+    String? mainProcessName,
+  }) {
     final from = previous.startedAt.millisecondsSinceEpoch - _deathMatchSlackMs;
     for (var i = 0; i < drained.length; i++) {
       for (final report in drained[i]) {
+        final process = report['crash_process_name'];
+        if (process is String && process.isNotEmpty) {
+          final main =
+              mainProcessName != null && mainProcessName.isNotEmpty
+                  ? process == mainProcessName
+                  : !process.contains(':');
+          if (!main) continue;
+        }
         final at = crashReportMillis(report);
         if (at == null ? i == 0 : at >= from) return true;
       }
@@ -1822,6 +1838,17 @@ class ScoutFlutter {
   }
 
   static const _deathMatchSlackMs = 1000;
+
+  /// The app's main process name on Android: its package name.
+  static Future<String?> _mainProcessName() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final name = (await PackageInfo.fromPlatform()).packageName;
+      return name.isEmpty ? null : name;
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// When the reported death happened, epoch ms; null when the report
   /// doesn't say.
