@@ -180,6 +180,22 @@ class AnrWatchdogTest {
     }
 
     @Test
+    fun aMainThreadAnsweringAfterTheWindowIsJudgedWithoutThePause() {
+        // Paused 10 s while a 350 ms block was pending; the main thread answers after the
+        // recovery window but well before the threshold of real silence.
+        val count = AtomicInteger(0)
+        startWatchdog(600) { count.incrementAndGet() }
+
+        Thread.sleep(100)
+        blockMainFor(350)
+        Thread.sleep(30)
+        clockOffsetNs.addAndGet(10_000_000_000L)
+        Thread.sleep(800)
+
+        assertEquals("the pause must not make it a hang", 0, count.get())
+    }
+
+    @Test
     fun aHangThroughAPauseIsReportedOnceTheWindowHasPassed() {
         // The main thread is stuck before, through and after the pause: a real hang, whose
         // watchdog was starved. It must not be hidden.
@@ -196,7 +212,7 @@ class AnrWatchdogTest {
         clockOffsetNs.addAndGet(10_000_000_000L)
 
         assertTrue(latch.await(2, TimeUnit.SECONDS))
-        assertTrue("the raw pending time, pause included (${reported.get()})", reported.get() >= 10_000)
+        assertTrue("the pause is not counted (${reported.get()})", reported.get() in 400 until 10_000)
     }
 
     @Test
