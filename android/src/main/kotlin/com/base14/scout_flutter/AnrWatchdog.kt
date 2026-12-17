@@ -19,11 +19,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  * main thread is still wedged (so callers can capture a live thread dump),
  * and re-arms only after the main thread answers the ping (recovery).
  *
- * Time the watchdog itself didn't run is not counted: when one of its
- * sleeps overshoots by more than [overshootToleranceMs], the whole process
- * was paused (a debugger, the cached-apps freezer, an overloaded host) and
- * the main thread had no chance to answer either. Counting that gap made a
- * healthy app report an ANR right after it resumed.
+ * A pause of the whole process is not judged as a hang: when one of the
+ * watchdog's sleeps overshoots by more than [overshootToleranceMs], the
+ * process was paused (a debugger, the cached-apps freezer, an overloaded
+ * host) and the main thread had no chance to answer either. The main thread
+ * then gets [recoveryWindowMs] to answer before the raw pending time is
+ * judged again; judging at once made a healthy app report an ANR right after
+ * it resumed. A main thread still stuck after the window is reported, with
+ * the pause counted, as scout-ios and scout-react do.
  *
  * [poster] and [nanoClock] are injectable for JVM tests; production uses the
  * main looper and System.nanoTime.
@@ -35,6 +38,7 @@ class AnrWatchdog(
     private val tickMs: Long = 100L,
     private val idleGapMs: Long = 500L,
     private val overshootToleranceMs: Long = 1_000L,
+    private val recoveryWindowMs: Long = 1_000L,
     private val nanoClock: () -> Long = System::nanoTime,
 ) {
     private var watchdogThread: Thread? = null
@@ -49,7 +53,8 @@ class AnrWatchdog(
         watchdogThread = Thread({
             while (running) {
                 val responded = AtomicBoolean(false)
-                var postedAtNs = nanoClock()
+                val postedAtNs = nanoClock()
+                var judgeFromNs = Long.MIN_VALUE
                 poster { responded.set(true) }
 
                 var fired = false
@@ -59,11 +64,12 @@ class AnrWatchdog(
                 while (running && !responded.get()) {
                     val sleptFromNs = nanoClock()
                     if (!sleepQuietly(tickMs)) return@Thread
-                    val overshootMs = (nanoClock() - sleptFromNs) / 1_000_000 - tickMs
-                    // The process was paused, not the main thread hung: the
-                    // pause doesn't count toward the pending time.
-                    if (overshootMs > overshootToleranceMs) postedAtNs += overshootMs * 1_000_000
-                    if (fired || responded.get()) continue
+                    val nowNs = nanoClock()
+                    val overshootMs = (nowNs - sleptFromNs) / 1_000_000 - tickMs
+                    // The process was paused: the main thread gets a window
+                    // to answer the ping before it is judged.
+                    if (overshootMs > overshootToleranceMs) judgeFromNs = nowNs + recoveryWindowMs * 1_000_000
+                    if (fired || responded.get() || nanoClock() < judgeFromNs) continue
                     val pendingMs = (nanoClock() - postedAtNs) / 1_000_000
                     if (pendingMs >= thresholdMs) {
                         fired = true

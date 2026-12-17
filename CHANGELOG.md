@@ -13,9 +13,14 @@
   ANR.** It measured how long its ping went unanswered by the clock, so time
   in which nothing in the process ran (a debugger pause, Android's
   cached-apps freezer, an overloaded device) counted as a main-thread hang,
-  and a healthy app reported an ANR as soon as it resumed. Time the watchdog
-  itself didn't run (a sleep overshooting by more than a second) no longer
-  counts. Real hangs are detected as before.
+  and a healthy app reported an ANR as soon as it resumed. When a watchdog
+  sleep overshoots by more than a second, the main thread now gets a second
+  to answer before it is judged. A main thread still stuck after that is
+  reported as before, pause included.
+- **Crash times from the Dart crash marker are sent in UTC.**
+  `crash.timestamp` and `crash.started_at` on `app_crash` were local times
+  without a zone (`2026-12-17T18:30:00.000`), which read as UTC downstream
+  and moved the crash by the device's UTC offset. They now end in `Z`.
 
 ## 0.5.0
 
