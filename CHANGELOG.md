@@ -9,6 +9,13 @@
   holds just the main thread, and `anr.thread_count` is no longer sent. Full all-thread
   ANR dumps still come from `ApplicationExitInfo` (Android 11+), in
   `crash.tombstone`.
+- **Android ANR watchdog no longer reports a pause of the whole app as an
+  ANR.** It measured how long its ping went unanswered by the clock, so time
+  in which nothing in the process ran (a debugger pause, Android's
+  cached-apps freezer, an overloaded device) counted as a main-thread hang,
+  and a healthy app reported an ANR as soon as it resumed. Time the watchdog
+  itself didn't run (a sleep overshooting by more than a second) no longer
+  counts. Real hangs are detected as before.
 
 ## 0.5.0
 
