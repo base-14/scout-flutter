@@ -52,6 +52,40 @@ void main() {
       );
     });
 
+    test('only the main process\'s exit record supersedes it', () {
+      final remote = {
+        'crash_type': 'native_crash',
+        'crash_death_timestamp_ms': ms + 300000,
+        'crash_process_name': 'com.example.app:remote',
+      };
+      final main = {...remote, 'crash_process_name': 'com.example.app'};
+      expect(
+        ScoutFlutter.crashReportsCoverDeath(previous, [
+          [],
+          [],
+          [remote],
+        ], mainProcessName: 'com.example.app'),
+        isFalse,
+      );
+      expect(
+        ScoutFlutter.crashReportsCoverDeath(previous, [
+          [],
+          [],
+          [remote],
+        ]),
+        isFalse,
+        reason: 'without the package name, a ":" name is a secondary process',
+      );
+      expect(
+        ScoutFlutter.crashReportsCoverDeath(previous, [
+          [],
+          [],
+          [main],
+        ], mainProcessName: 'com.example.app'),
+        isTrue,
+      );
+    });
+
     test('a report of an earlier death does not', () {
       final older = {
         'crash_type': 'native_crash',
