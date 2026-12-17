@@ -56,6 +56,9 @@ class AnrWatchdogTest {
         mainSim.join(1000)
     }
 
+    /** Added to the watchdog's clock: a jump stands in for the whole process being paused. */
+    private val clockOffsetNs = AtomicLong(0)
+
     private fun startWatchdog(
         thresholdMs: Long,
         onAnr: (Long) -> Unit,
@@ -66,6 +69,8 @@ class AnrWatchdogTest {
             poster = { r -> queue.add(r) },
             tickMs = 10L,
             idleGapMs = 10L,
+            overshootToleranceMs = 100L,
+            nanoClock = { System.nanoTime() + clockOffsetNs.get() },
         )
         watchdog!!.start()
     }
@@ -149,5 +154,32 @@ class AnrWatchdogTest {
             "reported duration (${reported.get()}) must be >= threshold",
             reported.get() >= 200,
         )
+    }
+
+    @Test
+    fun aPauseOfTheWholeProcessIsNotAnAnr() {
+        val count = AtomicInteger(0)
+        startWatchdog(400) { count.incrementAndGet() }
+
+        Thread.sleep(100)
+        blockMainFor(150) // a ping is pending, well under the threshold
+        Thread.sleep(50)
+        clockOffsetNs.addAndGet(10_000_000_000L) // 10 s pass while nothing runs
+        Thread.sleep(500)
+
+        assertEquals("the pause must not count as a hang", 0, count.get())
+    }
+
+    @Test
+    fun aHangAfterAPauseIsStillDetected() {
+        val latch = CountDownLatch(1)
+        startWatchdog(200) { latch.countDown() }
+
+        Thread.sleep(50)
+        clockOffsetNs.addAndGet(10_000_000_000L)
+        Thread.sleep(100)
+        blockMainFor(600)
+
+        assertTrue(latch.await(2, TimeUnit.SECONDS))
     }
 }
