@@ -458,7 +458,11 @@ object CrashReporter {
         if (!enabled) return
         try {
             val dir = crashDir ?: return
-            val timestamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).format(Date())
+            // UTC, as the trailing Z says; the device's zone would shift the crash.
+            val timestamp =
+                SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+                    .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+                    .format(Date())
             val file = File(dir, "${CRASH_FILE_PREFIX}${System.currentTimeMillis()}.json")
             val sw = StringWriter()
             throwable.printStackTrace(PrintWriter(sw))

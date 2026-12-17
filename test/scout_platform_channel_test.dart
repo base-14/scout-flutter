@@ -225,8 +225,10 @@ void main() {
         const MethodCall('onAnrDetected', {
           'duration': 6000,
           'main_thread_stack': 'main.dart:1',
-          'threads_json': '[]',
-          'thread_count': 7,
+          // Android sends only the main thread (B14-3769).
+          'threads_json':
+              '[{"name":"main","state":"RUNNABLE","priority":5,'
+              '"daemon":false,"frames":["main.dart:1"]}]',
         }),
       );
       await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -234,7 +236,8 @@ void main() {
 
       expect(duration, 6000);
       expect(received?['main_thread_stack'], 'main.dart:1');
-      expect(received?['thread_count'], 7);
+      expect(received?.containsKey('thread_count'), isFalse);
+      expect(received?['threads_json'], contains('"name":"main"'));
     });
 
     test('setAnrHandler ignores unknown methods', () async {

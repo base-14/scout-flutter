@@ -60,4 +60,6 @@ android {
 dependencies {
     implementation 'io.base14:scout-android:0.1.13'
     testImplementation 'junit:junit:4.13.2'
+    // Real org.json for JVM tests (android.jar's is a stub).
+    testImplementation 'org.json:json:20240303'
 }

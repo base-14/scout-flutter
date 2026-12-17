@@ -6,20 +6,39 @@ import org.json.JSONObject
 
 object ThreadDumpCollector {
 
-    private const val MAX_BYTES = 32_000
     private const val MAX_FRAMES_PER_THREAD = 64
 
-    fun capture(): Map<String, Any> {
-        val out = HashMap<String, Any>()
+    fun capture(): Map<String, Any> =
         try {
-            val mainThread = Looper.getMainLooper().thread
-            out["main_thread_stack"] = formatStack(mainThread.stackTrace)
+            captureMainThread(Looper.getMainLooper().thread)
+        } catch (_: Throwable) {
+            HashMap()
+        }
+
+    /**
+     * Captures only [mainThread]'s stack. Never use Thread.getAllStackTraces()
+     * here: it makes ART suspend every thread, and if one doesn't suspend
+     * within ART's timeout the runtime aborts the whole process ("Thread
+     * suspension timed out"). Full all-thread dumps come from
+     * ExitInfoCollector (ApplicationExitInfo, Android 11+).
+     *
+     * `threads_json` keeps its shape, holding just the main thread.
+     * `thread_count` is not sent: the RUM UI reads it as the process's
+     * thread count, which this no longer measures.
+     */
+    internal fun captureMainThread(mainThread: Thread): Map<String, Any> {
+        val out = HashMap<String, Any>()
+        val frames = try {
+            mainThread.stackTrace
+        } catch (_: Throwable) {
+            return out
+        }
+        try {
+            out["main_thread_stack"] = formatStack(frames)
         } catch (_: Throwable) {
         }
         try {
-            val all = Thread.getAllStackTraces()
-            out["thread_count"] = all.size
-            out["threads_json"] = threadsJson(all)
+            out["threads_json"] = threadsJson(mainThread, frames)
         } catch (_: Throwable) {
         }
         return out
@@ -39,28 +58,20 @@ object ThreadDumpCollector {
         return sb.toString()
     }
 
-    private fun threadsJson(all: Map<Thread, Array<StackTraceElement>>): String {
-        val arr = JSONArray()
-        var totalBytes = 0
-        for ((thread, frames) in all) {
-            val obj = JSONObject()
-            obj.put("name", thread.name)
-            obj.put("state", thread.state.name)
-            obj.put("priority", thread.priority)
-            obj.put("daemon", thread.isDaemon)
-            val frameArr = JSONArray()
-            var count = 0
-            for (frame in frames) {
-                if (count >= MAX_FRAMES_PER_THREAD) break
-                frameArr.put(frame.toString())
-                count++
-            }
-            obj.put("frames", frameArr)
-            val rendered = obj.toString()
-            if (totalBytes + rendered.length > MAX_BYTES) break
-            arr.put(obj)
-            totalBytes += rendered.length
+    private fun threadsJson(thread: Thread, frames: Array<StackTraceElement>): String {
+        val obj = JSONObject()
+        obj.put("name", thread.name)
+        obj.put("state", thread.state.name)
+        obj.put("priority", thread.priority)
+        obj.put("daemon", thread.isDaemon)
+        val frameArr = JSONArray()
+        var count = 0
+        for (frame in frames) {
+            if (count >= MAX_FRAMES_PER_THREAD) break
+            frameArr.put(frame.toString())
+            count++
         }
-        return arr.toString()
+        obj.put("frames", frameArr)
+        return JSONArray().put(obj).toString()
     }
 }
