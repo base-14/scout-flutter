@@ -59,6 +59,9 @@ class AnrWatchdogTest {
     /** Added to the watchdog's clock: a jump stands in for the whole process being paused. */
     private val clockOffsetNs = AtomicLong(0)
 
+    @Volatile private var starved = false
+    private val starvedExtraNs = 200_000_000L
+
     private fun startWatchdog(
         thresholdMs: Long,
         onAnr: (Long) -> Unit,
@@ -72,6 +75,11 @@ class AnrWatchdogTest {
             overshootToleranceMs = 100L,
             recoveryWindowMs = 100L,
             nanoClock = { System.nanoTime() + clockOffsetNs.get() },
+            sleeper = { ms ->
+                Thread.sleep(ms)
+                // A starved watchdog: each of its sleeps takes far longer than asked.
+                if (starved) clockOffsetNs.addAndGet(starvedExtraNs)
+            },
         )
         watchdog!!.start()
     }
@@ -189,6 +197,23 @@ class AnrWatchdogTest {
 
         assertTrue(latch.await(2, TimeUnit.SECONDS))
         assertTrue("the raw pending time, pause included (${reported.get()})", reported.get() >= 10_000)
+    }
+
+    @Test
+    fun steadyStarvationStillReportsAHang() {
+        // Every watchdog sleep oversleeps while the main thread is stuck: the recovery window is
+        // granted once per ping, then the hang is judged. Re-granting it on every oversleep would
+        // never judge it.
+        val latch = CountDownLatch(1)
+        startWatchdog(400) { latch.countDown() }
+        Thread.sleep(50)
+        blockMainFor(3_000)
+        starved = true
+        try {
+            assertTrue(latch.await(2, TimeUnit.SECONDS))
+        } finally {
+            starved = false
+        }
     }
 
     @Test
