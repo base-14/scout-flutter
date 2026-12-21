@@ -80,4 +80,19 @@ void main() {
       expect(ScoutFlutter.selectNewExitInfoRecords(records, 0), isEmpty);
     });
   });
+
+  group('wellFormedExitInfo', () {
+    test('drops only the records the filters cannot read', () {
+      final good = _record('native_crash', deathTsMs: 300);
+      final records = <Map<String, dynamic>>[
+        {'crash_type': 'anr', 'crash_death_timestamp_ms': 'not-a-number'},
+        {'crash_type': 7, 'crash_death_timestamp_ms': 100},
+        good,
+        _record('jvm_crash'),
+      ];
+      final kept = ScoutFlutter.wellFormedExitInfo(records);
+      expect(kept, [good, records.last]);
+      expect(ScoutFlutter.exitInfoWatermarkOf(kept), 300);
+    });
+  });
 }

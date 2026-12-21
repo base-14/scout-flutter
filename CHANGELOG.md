@@ -24,6 +24,12 @@
   `anr.duration` is still how long the main thread had been stuck when the
   ANR was detected (about the threshold), not the hang's full length as
   scout-android and scout-react report it.
+- **One malformed Android exit record no longer stops crash reporting.**
+  A record whose fields had unexpected types made the exit-info filters
+  throw, which failed the whole start-up crash check (no `app_crash`, no
+  `native_crash`, no new marker). Such a record is now dropped on its own;
+  the other exit records, the in-process reports and the unclean-exit check
+  still go out.
 - **Crash times from the Dart crash marker are sent in UTC.**
   `crash.timestamp` and `crash.started_at` on `app_crash` were local times
   without a zone (`2026-12-17T18:30:00.000`), which read as UTC downstream

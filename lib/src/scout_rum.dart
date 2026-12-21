@@ -1768,6 +1768,18 @@ class ScoutFlutter {
         .toList();
   }
 
+  /// The exit records whose fields have the types the filters read; a
+  /// malformed one is dropped alone, so it can't hide the others.
+  @visibleForTesting
+  static List<Map<String, dynamic>> wellFormedExitInfo(
+    List<Map<String, dynamic>> records,
+  ) =>
+      records.where((r) {
+        final ts = r['crash_death_timestamp_ms'];
+        final type = r['crash_type'];
+        return (ts == null || ts is int) && (type == null || type is String);
+      }).toList();
+
   /// Highest death timestamp in [records]; 0 when none carry one.
   @visibleForTesting
   static int exitInfoWatermarkOf(List<Map<String, dynamic>> records) {
@@ -1895,9 +1907,9 @@ class ScoutFlutter {
     // are not crashes, and already-drained records must not re-emit.
     // The other sources consume their reports on read and use their own
     // type names, so they pass through untouched.
-    // A malformed record makes these throw; the other sources, already
-    // consumed on read, are still returned.
-    final exitInfoAll = results.removeLast();
+    // A malformed record is dropped alone; should the filters still throw,
+    // the other sources, already consumed on read, are returned.
+    final exitInfoAll = wellFormedExitInfo(results.removeLast());
     var exitInfoNew = <Map<String, dynamic>>[];
     try {
       final watermark = await _readExitInfoWatermark();

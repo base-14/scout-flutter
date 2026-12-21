@@ -28,11 +28,14 @@ class NoGetAllStackTracesTest {
     fun commentsAreIgnoredButCodeIsNot() {
         assertTrue("x" !in withoutComments("/* x */ // x\n/** \n * x\n */"))
         assertTrue("getAllStackTraces" in withoutComments("val m = Thread.getAllStackTraces() // ok"))
+        assertTrue(
+            "getAllStackTraces" in withoutComments("val u = \"https://x\"; val m = Thread.getAllStackTraces()"),
+        )
     }
 
-    /** Drops block and line comments; good enough for a source scan. */
+    /** Drops block and line comments; a `//` inside a word, as in a URL, is not a comment. */
     private fun withoutComments(source: String): String =
         source
             .replace(Regex("""/\*.*?\*/""", RegexOption.DOT_MATCHES_ALL), "")
-            .replace(Regex("""//[^\n]*"""), "")
+            .replace(Regex("""(^|\s)//[^\n]*""", RegexOption.MULTILINE), "$1")
 }
