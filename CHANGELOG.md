@@ -8,7 +8,11 @@
   thread's stack. `anr.main_thread_stack` is unchanged; `anr.threads_json`
   holds just the main thread, and `anr.thread_count` is no longer sent. Full all-thread
   ANR dumps still come from `ApplicationExitInfo` (Android 11+), in
-  `crash.tombstone`.
+  `crash.tombstone`. This is the plugin's own watchdog, used when the app
+  doesn't delegate to `io.base14:scout-android`. Most apps delegate, and get
+  the same fix only once the scout-android pin in `android/build.gradle` is
+  moved to a release that contains it (scout-kotlin-multiplatform#7, not
+  released yet).
 - **Android ANR watchdog no longer reports a pause of the whole app as an
   ANR.** It measured how long its ping went unanswered by the clock, so time
   in which nothing in the process ran (a debugger pause, Android's
@@ -16,7 +20,10 @@
   and a healthy app reported an ANR as soon as it resumed. When a watchdog
   sleep overshoots by more than a second, the main thread now gets a second
   to answer before it is judged. A main thread still stuck after that is
-  reported as before, pause included.
+  reported, with that first pause left out of how long it was stuck.
+  `anr.duration` is still how long the main thread had been stuck when the
+  ANR was detected (about the threshold), not the hang's full length as
+  scout-android and scout-react report it.
 - **Crash times from the Dart crash marker are sent in UTC.**
   `crash.timestamp` and `crash.started_at` on `app_crash` were local times
   without a zone (`2026-12-17T18:30:00.000`), which read as UTC downstream
@@ -30,6 +37,9 @@
   read first, and the `app_crash` is skipped when one of them is from the
   time that session started on. An exit with no report (an OOM or watchdog
   kill the OS didn't record) still sends `app_crash`.
+- **The Android watchdog's `anr.threads_json` marks a cut stack.** A stack
+  longer than 64 frames now ends with a `"..."` entry, as scout-android's
+  does.
 
 ## 0.5.0
 
