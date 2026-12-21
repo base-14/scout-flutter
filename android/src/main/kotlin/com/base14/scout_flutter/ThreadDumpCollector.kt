@@ -67,7 +67,10 @@ object ThreadDumpCollector {
         val frameArr = JSONArray()
         var count = 0
         for (frame in frames) {
-            if (count >= MAX_FRAMES_PER_THREAD) break
+            if (count >= MAX_FRAMES_PER_THREAD) {
+                frameArr.put("...")
+                break
+            }
             frameArr.put(frame.toString())
             count++
         }

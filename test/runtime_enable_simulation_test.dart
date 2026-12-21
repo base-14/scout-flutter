@@ -79,13 +79,18 @@ void main() {
     ScoutFlutter.logError('err $marker', attributes: {'marker': marker});
   }
 
-  void standaloneNative({List<Map<String, Object>> exitInfo = const []}) {
+  void standaloneNative({
+    List<Map<String, Object>> exitInfo = const [],
+    List<Map<String, Object>> nativeCrashes = const [],
+  }) {
     messenger.setMockMethodCallHandler(native, (call) async {
       switch (call.method) {
         case 'initNativeDelegate':
           return false; // Dart exports
         case 'getExitInfoReports':
           return exitInfo;
+        case 'getNativeCrashReports':
+          return nativeCrashes;
         default:
           return null;
       }
@@ -280,6 +285,62 @@ void main() {
           .map((s) => s['crash.reason']);
       expect(reasons, ['enabled-run']);
       expect(stored.existsSync(), isFalse, reason: 'cleared once enabled');
+    },
+  );
+
+  test(
+    'standalone: a malformed exit record does not take out crash detection',
+    () async {
+      // Launch 1, enabled: the process dies without a clean pause.
+      final launch1 = DateTime.now().millisecondsSinceEpoch;
+      standaloneNative();
+      ScoutFlutter.initialize(config: config(enabled: true));
+      await initialized();
+      await until(() => crashMarker().existsSync());
+      await pumpChannel();
+      final crashedSession = ScoutFlutter.sessionId;
+      ScoutFlutter.resetForTesting();
+      // ignore: invalid_use_of_visible_for_testing_member
+      await OTel.reset();
+
+      // Launch 2: a record whose death time isn't an int sits next to a
+      // valid one. The other sources, the valid record and the marker must
+      // still work.
+      final launch2 = DateTime.now().millisecondsSinceEpoch;
+      standaloneNative(
+        exitInfo: [
+          {'crash_type': 'anr', 'crash_death_timestamp_ms': 'not-a-number'},
+          {
+            'crash_type': 'native_crash',
+            'crash_reason': 'exit-record',
+            // An earlier death, so the unclean exit is still launch 1's.
+            'crash_death_timestamp_ms': launch1 - 60000,
+          },
+        ],
+        nativeCrashes: [
+          {
+            'crash_type': 'jvm_exception',
+            'crash_reason': 'in-process',
+            'crash_timestamp': '2020-01-01T00:00:00.000Z',
+          },
+        ],
+      );
+      ScoutFlutter.initialize(config: config(enabled: true));
+      await initialized();
+      await collector.awaitSpan(null, 'app_crash');
+      await collector.awaitSpan(null, 'native_crash');
+      expect(
+        collector.unmarked('app_crash').single['crash.previous_session_id'],
+        crashedSession,
+      );
+      // The malformed record costs only itself: the valid one still goes out.
+      expect(
+        collector.unmarked('native_crash').map((s) => s['crash.reason']),
+        unorderedEquals(['in-process', 'exit-record']),
+      );
+      final marker =
+          json.decode(crashMarker().readAsStringSync()) as Map<String, dynamic>;
+      expect(marker['started_at'] as int, greaterThanOrEqualTo(launch2));
     },
   );
 

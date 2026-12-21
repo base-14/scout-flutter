@@ -25,6 +25,8 @@ pubspec.lock
 **/android/.cxx/
 **/android/app/.cxx/
 **/android/captures/
+android/unit-tests/.gradle/
+android/unit-tests/.kotlin/
 **/android/**/GeneratedPluginRegistrant.java
 
 # iOS / macOS

@@ -42,6 +42,7 @@ before its native versions are published.
 
 ## Local build
 
-- Use `make ci` (format check, analyze, test).
+- Use `make ci` (format check, analyze, test, and `make test-android`: the Android plugin's JVM
+  unit tests in the standalone Gradle project `android/unit-tests`, which needs a JDK 17+).
 - To test against an unreleased KMP build, publish it to mavenLocal with a `-local` version and
   point the pin at it temporarily. Never commit a `-local` pin.

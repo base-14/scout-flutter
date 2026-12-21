@@ -28,8 +28,12 @@ class ThreadDumpCollectorTest {
         val t = Thread({ recurse(depth) }, "fake-main")
         t.start()
         assertTrue(parked.await(2, TimeUnit.SECONDS))
-        // Let it reach the wait inside await().
-        while (t.state != Thread.State.WAITING) Thread.sleep(5)
+        // Let it reach the wait inside await(), but don't hang the build if it never does.
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (t.state != Thread.State.WAITING) {
+            assertTrue("fake-main never parked: ${t.state}", System.nanoTime() < deadline)
+            Thread.sleep(5)
+        }
         thread = t
         return t
     }
@@ -65,10 +69,11 @@ class ThreadDumpCollectorTest {
         assertTrue(frames.length() > 0)
         assertTrue(frames.getString(0).isNotEmpty())
         assertTrue((0 until frames.length()).any { frames.getString(it).contains("stuckOnMainThread") })
+        assertTrue("untruncated: no \"...\"", frames.length() < 64 && frames.getString(frames.length() - 1) != "...")
     }
 
     @Test
-    fun capsFramesAt64() {
+    fun capsFramesAt64AndMarksTheCut() {
         val t = startStuckThread(depth = 200)
 
         val dump = ThreadDumpCollector.captureMainThread(t)
@@ -76,8 +81,10 @@ class ThreadDumpCollectorTest {
         val stack = dump["main_thread_stack"] as String
         assertTrue(stack.endsWith("..."))
         assertEquals(64, stack.lines().count { it.isNotEmpty() && it != "..." })
+        // Like scout-android: 64 frames, then a "..." entry.
         val frames = JSONArray(dump["threads_json"] as String).getJSONObject(0).getJSONArray("frames")
-        assertEquals(64, frames.length())
+        assertEquals(65, frames.length())
+        assertEquals("...", frames.getString(64))
     }
 
     @Test
