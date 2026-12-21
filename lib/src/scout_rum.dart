@@ -876,7 +876,11 @@ class ScoutFlutter {
     // Crash detection — check previous session before writing new marker.
     // The native crash reports are read first: a death one of them reports
     // must not also be counted as the previous session's unclean exit.
-    final drained = _delegating ? null : await _collectCrashReports();
+    // A failure there must not skip the unclean-exit check or the new marker.
+    List<List<Map<String, dynamic>>>? drained;
+    try {
+      drained = _delegating ? null : await _collectCrashReports();
+    } catch (_) {}
     try {
       final previousCrash =
           _delegating ? null : await _crashDetector?.checkPreviousCrash();
@@ -1819,6 +1823,11 @@ class ScoutFlutter {
     List<List<Map<String, dynamic>>> drained, {
     String? mainProcessName,
   }) {
+    // A session can span relaunches (one resumed within the idle timeout),
+    // but the marker's `started_at` is not the session's start: each process
+    // writes it at its own first enabled point. So this bound is already the
+    // dead process's start, and a late report of an earlier death in the
+    // same session falls before it.
     final from = previous.startedAt.millisecondsSinceEpoch - _deathMatchSlackMs;
     for (var i = 0; i < drained.length; i++) {
       for (final report in drained[i]) {
@@ -1886,18 +1895,25 @@ class ScoutFlutter {
     // are not crashes, and already-drained records must not re-emit.
     // The other sources consume their reports on read and use their own
     // type names, so they pass through untouched.
+    // A malformed record makes these throw; the other sources, already
+    // consumed on read, are still returned.
     final exitInfoAll = results.removeLast();
-    final watermark = await _readExitInfoWatermark();
-    final exitInfoNew =
-        dropDisabledPeriodExitInfo(
-              selectNewExitInfoRecords(exitInfoAll, watermark),
-              _disabledSinceMs,
-            )
-            .where((r) => isCrashClassExitInfo(r['crash_type'] as String?))
-            .toList();
-    final newWatermark = exitInfoWatermarkOf(exitInfoAll);
-    if (newWatermark > (watermark ?? 0)) {
-      await _writeExitInfoWatermark(newWatermark);
+    var exitInfoNew = <Map<String, dynamic>>[];
+    try {
+      final watermark = await _readExitInfoWatermark();
+      exitInfoNew =
+          dropDisabledPeriodExitInfo(
+                selectNewExitInfoRecords(exitInfoAll, watermark),
+                _disabledSinceMs,
+              )
+              .where((r) => isCrashClassExitInfo(r['crash_type'] as String?))
+              .toList();
+      final newWatermark = exitInfoWatermarkOf(exitInfoAll);
+      if (newWatermark > (watermark ?? 0)) {
+        await _writeExitInfoWatermark(newWatermark);
+      }
+    } catch (_) {
+      exitInfoNew = [];
     }
     results.add(exitInfoNew);
     return results;
