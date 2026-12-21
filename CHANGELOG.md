@@ -1,3 +1,15 @@
+## Unreleased
+
+### Fixed
+- **Android ANR watchdog no longer risks aborting the app.** It read every
+  thread's stack with `Thread.getAllStackTraces()`, which makes ART suspend
+  all threads; if one didn't suspend in time, ART aborted the process
+  ("Thread suspension timed out"). The watchdog now reads only the main
+  thread's stack. `anr.main_thread_stack` is unchanged; `anr.threads_json`
+  holds just the main thread, and `anr.thread_count` is no longer sent. Full all-thread
+  ANR dumps still come from `ApplicationExitInfo` (Android 11+), in
+  `crash.tombstone`.
+
 ## 0.5.0
 
 ### Added
