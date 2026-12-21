@@ -1,6 +1,6 @@
-.PHONY: ci analyze test format-check fmt get release
+.PHONY: ci analyze test test-android format-check fmt get release
 
-ci: get analyze format-check test
+ci: get analyze format-check test test-android
 
 # Tag the current pubspec version and push it to trigger the
 # "Publish to pub.dev" GitHub Actions workflow (.github/workflows/publish.yml).
@@ -32,3 +32,8 @@ format-check:
 
 test:
 	flutter test
+
+# The Android plugin's JVM unit tests (needs only a JDK 17+; the wrapper
+# fetches Gradle). See android/unit-tests/settings.gradle.kts.
+test-android:
+	cd android/unit-tests && ./gradlew test --console=plain

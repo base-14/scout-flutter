@@ -14,4 +14,14 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      # For `make test-android`: the Android plugin's JVM unit tests run in a
+      # standalone Gradle project (android/unit-tests) whose Gradle version
+      # comes from its checked-in wrapper.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: true
       - run: make ci
