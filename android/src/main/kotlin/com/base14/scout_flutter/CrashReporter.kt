@@ -32,6 +32,9 @@ object CrashReporter {
     private const val PREF_ACTIVE_SINCE_LAST_CRASH = "active_secs_since_last_crash"
     private const val PREF_BG_SINCE_LAST_CRASH = "bg_secs_since_last_crash"
     private const val PREF_APP_UUID = "app_uuid"
+    /// mtime of the newest crash report the *_since_last_crash counters were
+    /// reset for.
+    private const val PREF_LAST_CRASH_MS = "last_crash_report_ms"
 
     /// Epoch ms at which RUM went disabled; present until the next enabled
     /// point. Reports written at or after it happened while disabled and are
@@ -76,6 +79,9 @@ object CrashReporter {
         }
 
         installNativeHandler(crashDir!!.absolutePath)
+        // A crash report the previous process left means it crashed: the
+        // *_since_last_crash counters start again from this launch.
+        resetCountersIfNewCrash(context)
         if (nativeAvailable) {
             pushStartupContext(context)
             pushExtendedContext(context)
@@ -313,6 +319,14 @@ object CrashReporter {
         pushActivityTimers()
     }
 
+    private fun resetCountersIfNewCrash(context: Context) {
+        val newest = crashDir?.let { CrashReportFiles.newestMillis(it) } ?: return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (newest <= prefs.getLong(PREF_LAST_CRASH_MS, 0L)) return
+        prefs.edit().putLong(PREF_LAST_CRASH_MS, newest).apply()
+        clearSessionsSinceLastCrash(context)
+    }
+
     /// Applies the RUM kill switch. Disabling records when it started (JVM
     /// crashes are then not written at all; native signal-handler reports
     /// still land on disk and are purged by timestamp). Enabling purges every
@@ -351,7 +365,9 @@ object CrashReporter {
         } catch (_: Exception) {}
     }
 
-    fun getPendingCrashReports(): List<Map<String, Any>> {
+    /// The saved crash reports, oldest first. With [keep], each stays on disk
+    /// until [deleteCrashReports] (see [CrashReportFiles.read]).
+    fun getPendingCrashReports(keep: Boolean = false): List<Map<String, Any>> {
         val dir = crashDir ?: return emptyList()
         if (!dir.exists()) return emptyList()
         val disabledSince = disabledSinceMs()
@@ -389,41 +405,36 @@ object CrashReporter {
         )
         val rawJsonKeys = arrayOf("crash_binary_images_json")
 
-        val reports = mutableListOf<Map<String, Any>>()
-        val files = dir.listFiles { file -> file.name.startsWith(CRASH_FILE_PREFIX) } ?: return emptyList()
         val nativeLibDir = appContext?.applicationInfo?.nativeLibraryDir
-
-        for (file in files.sortedBy { it.lastModified() }) {
-            if (isFromDisabledPeriod(file, disabledSince)) {
-                file.delete()
-                continue
-            }
-            try {
-                val json = JSONObject(file.readText())
-                val report = mutableMapOf<String, Any>()
-                for (k in stringKeys) if (json.has(k)) report[k] = json.optString(k, "")
-                for (k in intKeys) if (json.has(k)) report[k] = json.optInt(k, -1)
-                for (k in longKeys) if (json.has(k)) report[k] = json.optLong(k, -1)
-                for (k in boolKeys) if (json.has(k)) report[k] = json.optBoolean(k, false)
-                for (k in rawJsonKeys) if (json.has(k)) {
-                    val arr = json.optJSONArray(k)
-                    if (arr != null) {
-                        report[k] = if (k == "crash_binary_images_json") {
-                            enrichBinaryImagesWithBuildIds(arr, nativeLibDir)
-                        } else {
-                            arr.toString()
-                        }
+        return CrashReportFiles.read(dir, keep, { isFromDisabledPeriod(it, disabledSince) }) { text ->
+            val json = JSONObject(text)
+            val report = mutableMapOf<String, Any>()
+            for (k in stringKeys) if (json.has(k)) report[k] = json.optString(k, "")
+            for (k in intKeys) if (json.has(k)) report[k] = json.optInt(k, -1)
+            for (k in longKeys) if (json.has(k)) report[k] = json.optLong(k, -1)
+            for (k in boolKeys) if (json.has(k)) report[k] = json.optBoolean(k, false)
+            for (k in rawJsonKeys) if (json.has(k)) {
+                val arr = json.optJSONArray(k)
+                if (arr != null) {
+                    report[k] = if (k == "crash_binary_images_json") {
+                        enrichBinaryImagesWithBuildIds(arr, nativeLibDir)
+                    } else {
+                        arr.toString()
                     }
                 }
-                if (json.has("crash_signal_code_name")) {
-                    report["crash_signal_code_name"] = json.optString("crash_signal_code_name", "")
-                }
-                reports.add(report)
-            } catch (_: Exception) {}
-            file.delete()
+            }
+            if (json.has("crash_signal_code_name")) {
+                report["crash_signal_code_name"] = json.optString("crash_signal_code_name", "")
+            }
+            report
         }
+    }
 
-        return reports
+    /// Deletes the saved crash reports named [names] (file names, as
+    /// [getPendingCrashReports] handed them out).
+    fun deleteCrashReports(names: List<String>) {
+        val dir = crashDir ?: return
+        CrashReportFiles.delete(dir, names)
     }
 
     /**
@@ -471,6 +482,7 @@ object CrashReporter {
                 put("crash_reason", "${throwable.javaClass.name}: ${throwable.message ?: ""}")
                 put("crash_timestamp", timestamp)
                 put("crash_thread_name", thread.name)
+                put("crash_pid", android.os.Process.myPid())
                 put("crash_stack_trace", sw.toString())
                 put("crash_report_id", UUID.randomUUID().toString().replace("-", ""))
                 put("crash_report_type", "jvm_exception")

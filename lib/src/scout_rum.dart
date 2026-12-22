@@ -38,6 +38,8 @@ import 'scout_session_sampler.dart';
 import 'session_manager.dart';
 import 'breadcrumb_manager.dart';
 import 'crash_detector.dart';
+import 'crash_outbox.dart';
+import 'report_ids.dart';
 import 'global_tap_detector.dart';
 import 'scroll_observer.dart';
 import 'uuid.dart';
@@ -60,9 +62,6 @@ class ScoutFlutter {
 
   static ScoutFlutterConfig? _config;
   static final BreadcrumbManager _breadcrumbManager = BreadcrumbManager();
-  // Holds breadcrumbs.json content from the crashed session so the
-  // native_crash drain path can attach them. Cleared after drain.
-  static String? _previousSessionBreadcrumbs;
   static Map<String, Object> _userAttributes = {};
   static Map<String, Object> _sessionAttributes = {};
   static GlobalTapDetector? _tapDetector;
@@ -154,6 +153,7 @@ class ScoutFlutter {
   static String? _activeTraceId;
   static String? _activeSpanId;
   static CrashDetector? _crashDetector;
+  static CrashOutbox? _crashOutbox;
   static ScoutDebugLogger _debugLogger = const ScoutDebugLogger(enabled: false);
   // Cross-session stable identifier — persisted to disk on first init,
   // hydrated on every subsequent launch. Attached as `user.anonymous_id`
@@ -424,9 +424,9 @@ class ScoutFlutter {
   static Future<void> _bootstrap(ScoutFlutterConfig config) async {
     try {
       final tempDir = await getTemporaryDirectory();
-      _crashDetector = CrashDetector(
-        directory: Directory('${tempDir.path}/scout_crash'),
-      );
+      final crashDir = Directory('${tempDir.path}/scout_crash');
+      _crashDetector = CrashDetector(directory: crashDir);
+      _crashOutbox = CrashOutbox(directory: crashDir);
     } catch (_) {}
     if (config.enableErrorTracking) {
       _setupErrorHandlers();
@@ -621,6 +621,7 @@ class ScoutFlutter {
                 headers: config.headers,
                 maxRetries: config.maxRetries,
                 idleTimeout: spanLogIdleTimeout,
+                onExported: _onSpansExported,
               ),
               _debugLogger,
             )
@@ -629,6 +630,7 @@ class ScoutFlutter {
               headers: config.headers,
               maxRetries: config.maxRetries,
               idleTimeout: spanLogIdleTimeout,
+              onExported: _onSpansExported,
             );
 
     final resolvedServiceVersion = await _resolveServiceVersion(
@@ -871,101 +873,296 @@ class ScoutFlutter {
   /// native crash report, then this session's crash marker. Runs at the
   /// first enabled point of the process: init when the launch is enabled,
   /// else the first `setEnabled(true)`.
+  ///
+  /// Standalone, each report is saved in the [CrashOutbox] before its
+  /// source (crash file, exit-info watermark, marker) is deleted, and stays
+  /// there until the upload carrying its span succeeds. Reports an earlier
+  /// launch saved but couldn't get out are sent again, with the same
+  /// attributes.
   static Future<void> _runCrashChecks() async {
     _crashChecksPending = false;
-    // Crash detection — check previous session before writing new marker.
+    final detector = _crashDetector;
+    if (_delegating) {
+      // The engine reports crashes itself; the plugin's copies and the
+      // previous marker are never used.
+      try {
+        await detector?.releasePrevious();
+        await _markCrashSessionStarted();
+      } catch (_) {}
+      await _discardDelegatedCrashReports();
+      await _clearDisabledSince();
+      return;
+    }
+
+    final outbox = _crashOutbox;
+    var pending = const <PendingReport>[];
+    try {
+      pending = await outbox?.load() ?? const [];
+    } catch (_) {}
     // The native crash reports are read first: a death one of them reports
     // must not also be counted as the previous session's unclean exit.
     // A failure there must not skip the unclean-exit check or the new marker.
-    List<List<Map<String, dynamic>>>? drained;
+    _DrainedReports? drained;
     try {
-      drained = _delegating ? null : await _collectCrashReports();
+      drained = await _collectCrashReports();
+    } catch (_) {}
+    PreviousSession? previous;
+    try {
+      previous = await detector?.readPrevious();
+    } catch (_) {}
+    var fresh = const <PendingReport>[];
+    try {
+      fresh = await _newCrashReports(
+        drained?.reports ?? const [],
+        previous,
+        skip: {for (final r in pending) r.id},
+      );
+    } catch (_) {}
+    // Saved before their sources go, so a launch that dies from here on
+    // still has them.
+    try {
+      await outbox?.addAll(fresh);
     } catch (_) {}
     try {
-      final previousCrash =
-          _delegating ? null : await _crashDetector?.checkPreviousCrash();
-      if (previousCrash != null) {
-        _previousSessionBreadcrumbs = previousCrash.breadcrumbs;
-        // Extract error details from breadcrumbs for a self-contained crash span.
-        String? lastErrorType;
-        String? lastErrorMessage;
-        if (previousCrash.breadcrumbs != null) {
-          try {
-            final crumbs = json.decode(previousCrash.breadcrumbs!) as List;
-            for (var i = crumbs.length - 1; i >= 0; i--) {
-              final c = crumbs[i] as Map<String, dynamic>;
-              if (c['type'] == 'error') {
-                final msg = c['message'] as String? ?? '';
-                // Breadcrumb message format: "flutter_error: <exception>"
-                final colonIdx = msg.indexOf(': ');
-                if (colonIdx > 0) {
-                  lastErrorType = msg.substring(0, colonIdx);
-                  lastErrorMessage = msg.substring(colonIdx + 2);
-                } else {
-                  lastErrorType = 'error';
-                  lastErrorMessage = msg;
-                }
-                break;
-              }
-            }
-          } catch (_) {}
-        }
+      if (drained != null) await _releaseCrashSources(drained);
+      await detector?.releasePrevious();
+      await _markCrashSessionStarted();
+    } catch (_) {}
+    await _sendCrashReports([...pending, ...fresh]);
+    await _clearDisabledSince();
+  }
 
-        // Use the CRASHED session's ID and timestamp, not the new session.
-        final crashTime = previousCrash.lastActiveAt ?? previousCrash.startedAt;
-        // A native crash, exit record or MetricKit report of that death is
-        // sent below; this would count it twice. An exit with no report (an
-        // OOM or watchdog kill the OS didn't record) is still sent.
-        if (!crashReportsCoverDeath(
-          previousCrash,
-          drained ?? const [],
+  static Future<void> _markCrashSessionStarted() async {
+    final sm = _sessionManager;
+    if (_enabled && sm != null) {
+      // Delegated, no launch reads this marker: no heartbeat writes.
+      await _crashDetector?.markSessionStarted(
+        sessionId: sm.sessionId,
+        heartbeat: !_delegating,
+      );
+    }
+  }
+
+  /// The reports [drained] and [previous] hold, as they are to be sent,
+  /// leaving out those whose id is in [skip] (already pending).
+  ///
+  /// Three orthogonal native sources feed the same `native_crash` span
+  /// shape, so the backend doesn't need to branch on source:
+  ///   1. The iOS crash reporter / JVM uncaught + JNI signal handler
+  ///      (Android) — written at the moment of crash to disk in-process.
+  ///   2. MetricKit (iOS 14+) — delayed payloads the OS attributes
+  ///      asynchronously.
+  ///   3. ApplicationExitInfo (Android API 30+) — every process death
+  ///      the kernel knew about: ANR, OOM kill, native crash, etc.
+  static Future<List<PendingReport>> _newCrashReports(
+    List<List<Map<String, dynamic>>> drained,
+    PreviousSession? previous, {
+    required Set<String> skip,
+  }) async {
+    final drainStart = DateTime.now().toUtc();
+    final out = <PendingReport>[];
+    final installId = _anonymousId ?? '';
+    final crash = previous?.crash;
+    // A native crash, exit record or MetricKit report of that death is
+    // sent below; this would count it twice. An exit with no report (an
+    // OOM or watchdog kill the OS didn't record) is still sent.
+    if (crash != null &&
+        !crashReportsCoverDeath(
+          crash,
+          drained,
           mainProcessName: await _mainProcessName(),
         )) {
-          _emitSpan('app_crash', {
-            'session.id': previousCrash.sessionId,
-            'session.start_time':
-                previousCrash.startedAt.toUtc().toIso8601String(),
-            'crash.previous_session_id': previousCrash.sessionId,
-            'crash.started_at':
-                previousCrash.startedAt.toUtc().toIso8601String(),
-            'crash.timestamp': crashTime.toUtc().toIso8601String(),
-            'crash.status': previousCrash.status,
-            if (previousCrash.lastScreen != null)
-              'crash.last_screen': previousCrash.lastScreen!,
-            if (lastErrorType != null) 'error.type': lastErrorType,
-            if (lastErrorMessage != null) 'error.message': lastErrorMessage,
-            if (previousCrash.breadcrumbs != null)
-              'breadcrumbs': previousCrash.breadcrumbs!,
-            ..._userAttributes,
-            ..._sessionAttributes,
-            if (_connectivityType != 'unknown')
-              'network.connection.type': _connectivityType,
-          });
+      final id = reportIdOf([
+        'app_crash',
+        installId,
+        crash.sessionId,
+        '${crash.startedAt.millisecondsSinceEpoch}',
+      ]);
+      if (!skip.contains(id)) {
+        out.add(
+          PendingReport(
+            id: id,
+            spanName: 'app_crash',
+            attributes: _appCrashAttributes(crash, id),
+          ),
+        );
+      }
+    }
+
+    final breadcrumbs = previous?.breadcrumbs;
+    final drainUptimeSecs =
+        DateTime.now().toUtc().difference(drainStart).inMilliseconds / 1000.0;
+    final drainState = isInitialized ? 'initialized' : 'initializing';
+    for (final list in drained) {
+      for (final report in list) {
+        try {
+          final id = crashReportIdOf(report, installId: installId);
+          if (skip.contains(id)) continue;
+          report['crash_report_id'] = id;
+          report['crash_drain_app_state'] = drainState;
+          report['crash_drain_process_start_time'] =
+              drainStart.toIso8601String();
+          report['crash_drain_uptime_secs'] = drainUptimeSecs;
+          // The crashed process's own screen, never this launch's.
+          final pid = report['crash_pid'];
+          final screen =
+              pid is int && pid == previous?.pid ? previous?.lastScreen : null;
+          out.add(
+            PendingReport(
+              id: id,
+              spanName: 'native_crash',
+              attributes: _crashAttributes(
+                report,
+                breadcrumbs: breadcrumbs,
+                screen: screen,
+              ),
+            ),
+          );
+        } catch (_) {
+          /* never crash the host while reporting a crash */
         }
       }
-      final sm = _sessionManager;
-      if (_enabled && sm != null) {
-        await _crashDetector?.markSessionStarted(sessionId: sm.sessionId);
-      }
-    } catch (_) {}
-
-    // Drain every native-side crash pipeline. Three orthogonal sources:
-    //   1. The iOS crash reporter / JVM uncaught + JNI signal handler (Android) —
-    //      written at the moment of crash to disk in-process.
-    //   2. MetricKit (iOS 14+) — delayed payloads the OS attributes
-    //      asynchronously, including crashes/hangs we missed because
-    //      we couldn't write to disk in time.
-    //   3. ApplicationExitInfo (Android API 30+) — every process death
-    //      the kernel knew about: ANR, OOM kill, native crash, etc.
-    // All three feed the same `native_crash` span shape so the
-    // backend doesn't need to branch on source.
-    if (!_delegating) {
-      await _emitCrashReports(drained ?? const []);
-    } else {
-      await _discardDelegatedCrashReports();
     }
-    _previousSessionBreadcrumbs = null;
-    await _clearDisabledSince();
+    return out;
+  }
+
+  /// The `app_crash` attributes for the previous session's unclean exit.
+  static Map<String, Object> _appCrashAttributes(CrashReport crash, String id) {
+    // Extract error details from breadcrumbs for a self-contained crash span.
+    String? lastErrorType;
+    String? lastErrorMessage;
+    if (crash.breadcrumbs != null) {
+      try {
+        final crumbs = json.decode(crash.breadcrumbs!) as List;
+        for (var i = crumbs.length - 1; i >= 0; i--) {
+          final c = crumbs[i] as Map<String, dynamic>;
+          if (c['type'] == 'error') {
+            final msg = c['message'] as String? ?? '';
+            // Breadcrumb message format: "flutter_error: <exception>"
+            final colonIdx = msg.indexOf(': ');
+            if (colonIdx > 0) {
+              lastErrorType = msg.substring(0, colonIdx);
+              lastErrorMessage = msg.substring(colonIdx + 2);
+            } else {
+              lastErrorType = 'error';
+              lastErrorMessage = msg;
+            }
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+    // Use the CRASHED session's ID and timestamp, not the new session.
+    return {
+      'session.id': crash.sessionId,
+      'session.start_time': crash.startedAt.toUtc().toIso8601String(),
+      'crash.previous_session_id': crash.sessionId,
+      'crash.report_id': id,
+      'crash.started_at': crash.startedAt.toUtc().toIso8601String(),
+      'crash.timestamp': crash.estimatedDeathTime.toIso8601String(),
+      'crash.status': crash.status,
+      if (crash.lastScreen != null) ...{
+        'crash.last_screen': crash.lastScreen!,
+        'screen.name': crash.lastScreen!,
+      },
+      if (lastErrorType != null) 'error.type': lastErrorType,
+      if (lastErrorMessage != null) 'error.message': lastErrorMessage,
+      if (crash.breadcrumbs != null) 'breadcrumbs': crash.breadcrumbs!,
+      ..._userAttributes,
+      ..._sessionAttributes,
+      if (_connectivityType != 'unknown')
+        'network.connection.type': _connectivityType,
+    };
+  }
+
+  /// A crash report's id, the same on every launch that reads it: its own
+  /// `crash_report_id` (in-process reports), else one made from the
+  /// installation, the process and its death time (exit records).
+  @visibleForTesting
+  static String crashReportIdOf(
+    Map<String, dynamic> report, {
+    required String installId,
+  }) {
+    final own = report['crash_report_id'];
+    if (own is String && own.isNotEmpty) return own;
+    final pid = report['crash_pid'];
+    final death = report['crash_death_timestamp_ms'];
+    if (death is int) {
+      return reportIdOf(['exit', installId, '$pid', '$death']);
+    }
+    final file = report['scout_file'];
+    if (file is String && file.isNotEmpty) {
+      return reportIdOf(['file', installId, file]);
+    }
+    return reportIdOf([
+      'report',
+      installId,
+      '${report['crash_type']}',
+      '${report['crash_timestamp']}',
+      '$pid',
+    ]);
+  }
+
+  /// Deletes the sources [drained] was read from: the in-process crash
+  /// files, and the exit-info history up to what was read.
+  static Future<void> _releaseCrashSources(_DrainedReports drained) async {
+    final files = <String>[
+      for (final r in drained.inProcess)
+        if (r['scout_file'] case final String f) f,
+    ];
+    await ScoutPlatformChannel.deleteNativeCrashReports(files);
+    final watermark = drained.exitWatermark;
+    if (watermark != null) await _writeExitInfoWatermark(watermark);
+  }
+
+  /// Sends [reports] and tracks their spans until their upload succeeds.
+  /// A report that isn't sent (sampled out, dropped by beforeSend) is
+  /// removed at once, as are reports sent [CrashOutbox.maxSends] times.
+  static Future<void> _sendCrashReports(List<PendingReport> reports) async {
+    if (reports.isEmpty) return;
+    final outbox = _crashOutbox;
+    var toSend = reports;
+    if (outbox != null) {
+      try {
+        toSend = await outbox.beginSend(reports.map((r) => r.id));
+      } catch (_) {}
+    }
+    final notSent = <String>[];
+    for (final r in toSend) {
+      // Disabled meanwhile: kept for the next enabled point.
+      if (!_enabled) break;
+      try {
+        final spanId = _emitSpan(r.spanName, Map.of(r.attributes));
+        if (spanId == null) {
+          notSent.add(r.id);
+        } else {
+          outbox?.track(spanId, r.id);
+        }
+      } catch (_) {
+        /* never crash the host while reporting a crash */
+      }
+    }
+    try {
+      await outbox?.remove(notSent);
+    } catch (_) {}
+    // Out now rather than at the next export tick: the sooner the upload,
+    // the smaller the window in which a dying launch has to send them again.
+    if (toSend.length > notSent.length) {
+      unawaited(_spanProcessor?.forceFlush().catchError((_) {}));
+    }
+  }
+
+  /// The span exporter's report of an accepted upload.
+  static void _onSpansExported(List<Span> spans) {
+    final outbox = _crashOutbox;
+    if (outbox == null) return;
+    unawaited(
+      outbox
+          .confirmSpans([
+            for (final s in spans) s.spanContext.spanId.toString(),
+          ])
+          .catchError((_) {}),
+    );
   }
 
   /// Applies the beforeSend callback. Returns the (possibly modified) attributes,
@@ -992,12 +1189,13 @@ class ScoutFlutter {
   }
 
   /// Creates and immediately ends a span, subject to sampling and beforeSend.
-  static void _emitSpan(String name, Map<String, Object> attributes) {
-    if (!isInitialized) return;
-    if (!_sampleGate.shouldSampleSpan(name)) return;
+  /// Returns its span id, or null when it wasn't sent.
+  static String? _emitSpan(String name, Map<String, Object> attributes) {
+    if (!isInitialized) return null;
+    if (!_sampleGate.shouldSampleSpan(name)) return null;
 
     final filtered = _applyBeforeSend('span', name, attributes);
-    if (filtered == null) return;
+    if (filtered == null) return null;
 
     final span = FlutterOTel.tracer.startSpan(
       name,
@@ -1006,13 +1204,15 @@ class ScoutFlutter {
 
     // Set active trace context so logs emitted around the same time
     // (e.g. debugPrint from error boundaries) get correlated.
+    String? spanId;
     try {
       final ctx = span.spanContext;
       _activeTraceId = ctx.traceId.toString();
-      _activeSpanId = ctx.spanId.toString();
+      spanId = _activeSpanId = ctx.spanId.toString();
     } catch (_) {}
 
     span.end();
+    return spanId;
   }
 
   /// Emits a "vital" — a user-defined or framework-defined
@@ -1812,9 +2012,8 @@ class ScoutFlutter {
     } catch (_) {}
   }
 
-  /// Pull every kind of native crash signal we can — the native crash reporter on iOS,
-  /// in-process JVM + JNI on Android, MetricKit, ApplicationExitInfo —
-  /// and emit each as a `native_crash` span with the full attribute set.
+  /// Delegated: the engine reports native crashes itself, so the plugin's
+  /// own saved reports are deleted unread.
   static Future<void> _discardDelegatedCrashReports() async {
     try {
       await ScoutPlatformChannel.getNativeCrashReports();
@@ -1888,12 +2087,13 @@ class ScoutFlutter {
     return null;
   }
 
-  /// Reads every native-side crash pipeline (see [_runCrashChecks]), one list
-  /// per source, the in-process reporter's first. Exit-info records are
-  /// filtered and its watermark advanced here.
-  static Future<List<List<Map<String, dynamic>>>> _collectCrashReports() async {
+  /// Reads every native-side crash pipeline (see [_newCrashReports]), one
+  /// list per source, the in-process reporter's first. Nothing is deleted:
+  /// in-process reports stay on disk and the exit-info watermark is not
+  /// moved until [_releaseCrashSources].
+  static Future<_DrainedReports> _collectCrashReports() async {
     final sources = <Future<List<Map<String, dynamic>>>>[
-      ScoutPlatformChannel.getNativeCrashReports(),
+      ScoutPlatformChannel.getNativeCrashReports(keep: true),
       ScoutPlatformChannel.getMetricKitReports(),
       ScoutPlatformChannel.getExitInfoReports(
         maxTombstoneBytes: _config?.maxTombstoneBytes ?? 131072,
@@ -1905,12 +2105,12 @@ class ScoutFlutter {
 
     // Exit-info (last source) needs both filters: benign exit reasons
     // are not crashes, and already-drained records must not re-emit.
-    // The other sources consume their reports on read and use their own
-    // type names, so they pass through untouched.
-    // A malformed record is dropped alone; should the filters still throw,
-    // the other sources, already consumed on read, are returned.
+    // The other sources use their own type names, so they pass through
+    // untouched. A malformed record is dropped alone; should the filters
+    // still throw, the other sources are returned.
     final exitInfoAll = wellFormedExitInfo(results.removeLast());
     var exitInfoNew = <Map<String, dynamic>>[];
+    int? exitWatermark;
     try {
       final watermark = await _readExitInfoWatermark();
       exitInfoNew =
@@ -1921,43 +2121,63 @@ class ScoutFlutter {
               .where((r) => isCrashClassExitInfo(r['crash_type'] as String?))
               .toList();
       final newWatermark = exitInfoWatermarkOf(exitInfoAll);
-      if (newWatermark > (watermark ?? 0)) {
-        await _writeExitInfoWatermark(newWatermark);
-      }
+      if (newWatermark > (watermark ?? 0)) exitWatermark = newWatermark;
     } catch (_) {
       exitInfoNew = [];
     }
-    results.add(exitInfoNew);
-    return results;
+    final inProcess = results.first;
+    results.add(mergeExitRecordsIntoInProcess(inProcess, exitInfoNew));
+    return _DrainedReports(
+      reports: results,
+      inProcess: inProcess,
+      exitWatermark: exitWatermark,
+    );
   }
 
-  /// Sends what [_collectCrashReports] read as `native_crash` spans.
-  static Future<void> _emitCrashReports(
-    List<List<Map<String, dynamic>>> results,
-  ) async {
-    final drainStart = DateTime.now().toUtc();
-    final totalReports = results.fold<int>(0, (sum, list) => sum + list.length);
-    if (totalReports > 0 && _previousSessionBreadcrumbs == null) {
-      _previousSessionBreadcrumbs =
-          await _crashDetector?.consumeOrphanedBreadcrumbs();
-    }
-    final drainEnd = DateTime.now().toUtc();
-    final drainUptimeSecs =
-        drainEnd.difference(drainStart).inMilliseconds / 1000.0;
-    final drainState = isInitialized ? 'initialized' : 'initializing';
-    for (final list in results) {
-      for (final crash in list) {
-        try {
-          crash['crash_drain_app_state'] = drainState;
-          crash['crash_drain_process_start_time'] =
-              drainStart.toIso8601String();
-          crash['crash_drain_uptime_secs'] = drainUptimeSecs;
-          _emitSpan('native_crash', _crashAttributes(crash));
-        } catch (_) {
-          /* never crash the host while reporting a crash */
+  /// How far apart an in-process crash report and the OS exit record of
+  /// the same process may be dated and still be taken for one death.
+  static const _sameDeathWindowMs = 60000;
+
+  /// The exit records that are not the same death as one of the
+  /// [inProcess] crash reports. On Android 11+ a JVM or native crash is
+  /// both an in-process report (with the stack) and an exit record (with
+  /// the OS's view); the in-process report is kept, and the exit record's
+  /// fields it doesn't have (the tombstone, importance, exit status,
+  /// memory) are added to it. Same death: same pid, dated within a minute.
+  @visibleForTesting
+  static List<Map<String, dynamic>> mergeExitRecordsIntoInProcess(
+    List<Map<String, dynamic>> inProcess,
+    List<Map<String, dynamic>> exitRecords,
+  ) {
+    final kept = <Map<String, dynamic>>[];
+    final taken = <Map<String, dynamic>>{};
+    for (final exit in exitRecords) {
+      final type = exit['crash_type'];
+      final pid = exit['crash_pid'];
+      final at = crashReportMillis(exit);
+      Map<String, dynamic>? twin;
+      if ((type == 'jvm_crash' || type == 'native_crash') &&
+          pid is int &&
+          at != null) {
+        for (final r in inProcess) {
+          if (taken.contains(r) || r['crash_pid'] != pid) continue;
+          final rAt = crashReportMillis(r);
+          if (rAt != null && (rAt - at).abs() <= _sameDeathWindowMs) {
+            twin = r;
+            break;
+          }
         }
       }
+      if (twin == null) {
+        kept.add(exit);
+        continue;
+      }
+      taken.add(twin);
+      for (final e in exit.entries) {
+        if (!twin.containsKey(e.key)) twin[e.key] = e.value;
+      }
     }
+    return kept;
   }
 
   /// Flatten one platform-side crash dict into the OTel attribute map
@@ -1966,7 +2186,11 @@ class ScoutFlutter {
   /// understands the iOS Mach world doesn't lose `mach_exception` /
   /// `mach_code` data and an Android backend doesn't lose
   /// `subreason` / `tombstone`.
-  static Map<String, Object> _crashAttributes(Map<String, dynamic> crash) {
+  static Map<String, Object> _crashAttributes(
+    Map<String, dynamic> crash, {
+    String? breadcrumbs,
+    String? screen,
+  }) {
     String? s(String k) {
       final x = crash[k];
       return x is String && x.isNotEmpty ? x : null;
@@ -2013,12 +2237,12 @@ class ScoutFlutter {
     }
     if (perReport != null) {
       out['breadcrumbs'] = perReport;
-    } else if (_previousSessionBreadcrumbs != null &&
-        _previousSessionBreadcrumbs!.isNotEmpty) {
-      out['breadcrumbs'] = _previousSessionBreadcrumbs!;
+    } else if (breadcrumbs != null && breadcrumbs.isNotEmpty) {
+      out['breadcrumbs'] = breadcrumbs;
     }
 
     out.addAll(_commonAttributes());
+    if (screen != null) out['screen.name'] = screen;
     return out;
   }
 
@@ -2238,10 +2462,7 @@ class ScoutFlutter {
       if (_crashChecksPending) {
         await _runCrashChecks();
       } else {
-        final sm = _sessionManager;
-        if (sm != null) {
-          await _crashDetector?.markSessionStarted(sessionId: sm.sessionId);
-        }
+        await _markCrashSessionStarted();
         await _clearDisabledSince();
       }
     } catch (_) {
@@ -2720,9 +2941,29 @@ class ScoutFlutter {
     _flushing = false;
     _activeTraceId = null;
     _activeSpanId = null;
+    _crashDetector?.dispose();
     _crashDetector = null;
+    _crashOutbox = null;
     _debugLogger = const ScoutDebugLogger(enabled: false);
   }
+}
+
+/// The crash reports [ScoutFlutter._collectCrashReports] read, one list per
+/// source, and what deleting their sources takes.
+class _DrainedReports {
+  final List<List<Map<String, dynamic>>> reports;
+
+  /// The in-process reports as read, each with its `scout_file`.
+  final List<Map<String, dynamic>> inProcess;
+
+  /// The exit-info watermark to save once the records are stored.
+  final int? exitWatermark;
+
+  _DrainedReports({
+    required this.reports,
+    required this.inProcess,
+    required this.exitWatermark,
+  });
 }
 
 class _ScoutOrientationObserver with WidgetsBindingObserver {

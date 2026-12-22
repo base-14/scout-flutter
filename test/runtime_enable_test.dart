@@ -135,13 +135,15 @@ void main() {
       final detector = CrashDetector(directory: dir);
       await detector.markSessionStarted(sessionId: 's1');
       await detector.markSessionEnded();
-      expect(await detector.checkPreviousCrash(), isNull);
+      expect(await CrashDetector(directory: dir).checkPreviousCrash(), isNull);
     });
 
     test('an enabled run\'s marker survives until checked', () async {
       final detector = CrashDetector(directory: dir);
       await detector.markSessionStarted(sessionId: 's1');
-      final report = await detector.checkPreviousCrash();
+      detector.dispose();
+      // The next launch reads it.
+      final report = await CrashDetector(directory: dir).checkPreviousCrash();
       expect(report?.sessionId, 's1');
     });
 

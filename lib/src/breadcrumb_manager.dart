@@ -13,7 +13,8 @@ class BreadcrumbManager {
     _buffer.add({
       'type': type,
       'message': message,
-      'time': DateTime.now().toIso8601String(),
+      // UTC: a local time without a zone reads as UTC downstream.
+      'time': DateTime.now().toUtc().toIso8601String(),
     });
     while (_buffer.length > maxBreadcrumbs) {
       _buffer.removeFirst();
