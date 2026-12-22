@@ -24,7 +24,7 @@ apply plugin: 'kotlin-android'
 
 android {
     namespace 'com.base14.scout_flutter'
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         minSdk 21
