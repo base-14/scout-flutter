@@ -310,8 +310,9 @@ static int append_binary_images_json(char *buf, int pos, int buflen, int *out_co
     return pos;
 }
 
-/* Format a Unix time as ISO 8601 UTC. Signal-safe (gmtime_r + manual format). */
-static int format_iso8601(char *buf, int buflen, time_t t) {
+/* Format a Unix time plus milliseconds as ISO 8601 UTC
+ * (2026-12-22T09:25:14.260Z). Signal-safe (gmtime_r + manual format). */
+static int format_iso8601_ms(char *buf, int buflen, time_t t, int ms) {
     struct tm tmv;
     gmtime_r(&t, &tmv);
     if (buflen < 25) {
@@ -344,13 +345,19 @@ static int format_iso8601(char *buf, int buflen, time_t t) {
     buf[p++] = ':';
     buf[p++] = '0' + (s / 10) % 10;
     buf[p++] = '0' + s % 10;
+    if (ms < 0 || ms > 999) ms = 0;
     buf[p++] = '.';
-    buf[p++] = '0';
-    buf[p++] = '0';
-    buf[p++] = '0';
+    buf[p++] = '0' + (ms / 100) % 10;
+    buf[p++] = '0' + (ms / 10) % 10;
+    buf[p++] = '0' + ms % 10;
     buf[p++] = 'Z';
     buf[p] = '\0';
     return p;
+}
+
+/* Format a Unix time as ISO 8601 UTC, with .000 milliseconds. */
+static int format_iso8601(char *buf, int buflen, time_t t) {
+    return format_iso8601_ms(buf, buflen, t, 0);
 }
 
 /* Read MemFree from /proc/meminfo. Returns bytes (kB * 1024) or -1.
@@ -614,8 +621,15 @@ static void crash_signal_handler(int sig, siginfo_t *info, void *context) {
     int thread_count = count_threads();
     long fault_addr = info ? (long)(uintptr_t)info->si_addr : 0;
     int si_code_int = info ? info->si_code : 0;
+    /* The crash time to the millisecond: clock_gettime is async-signal-safe
+     * (time() alone gave whole seconds). Same format as before. */
     char ts_iso[28];
-    format_iso8601(ts_iso, sizeof(ts_iso), time(NULL));
+    struct timespec crash_ts;
+    if (clock_gettime(CLOCK_REALTIME, &crash_ts) == 0) {
+        format_iso8601_ms(ts_iso, sizeof(ts_iso), crash_ts.tv_sec, (int)(crash_ts.tv_nsec / 1000000));
+    } else {
+        format_iso8601(ts_iso, sizeof(ts_iso), time(NULL));
+    }
     char boot_iso[28];
     if (g_system_boot_time_secs > 0) {
         format_iso8601(boot_iso, sizeof(boot_iso), (time_t)g_system_boot_time_secs);
