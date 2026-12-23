@@ -330,7 +330,12 @@ class CrashReport {
     for (final t in [lastActiveAt, lastSeenAt, _lastBreadcrumbTime()]) {
       if (t != null && t.isAfter(best)) best = t;
     }
-    return best.toUtc();
+    // Milliseconds, like the other crash times (breadcrumb times carry
+    // microseconds).
+    return DateTime.fromMillisecondsSinceEpoch(
+      best.millisecondsSinceEpoch,
+      isUtc: true,
+    );
   }
 
   DateTime? _lastBreadcrumbTime() {

@@ -284,6 +284,17 @@ void main() {
         ).estimatedDeathTime,
         DateTime.utc(2026, 12, 22, 10, 1, 30),
       );
+      final fromCrumb =
+          report(
+            crumbs: jsonEncode([
+              {'time': '2026-12-22T10:01:30.123456Z'},
+            ]),
+          ).estimatedDeathTime;
+      expect(
+        fromCrumb.toIso8601String(),
+        '2026-12-22T10:01:30.123Z',
+        reason: 'millisecond precision, like the other crash times',
+      );
       expect(
         report(crumbs: '[{"time":"not a time"}]').estimatedDeathTime,
         t0.add(const Duration(seconds: 5)),
