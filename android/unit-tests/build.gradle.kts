@@ -19,6 +19,7 @@ sourceSets {
       include(
         "android/os/**",
         "com/base14/scout_flutter/AnrWatchdog.kt",
+        "com/base14/scout_flutter/CrashReportFiles.kt",
         "com/base14/scout_flutter/ElfBuildId.kt",
         "com/base14/scout_flutter/ThreadDumpCollector.kt",
       )

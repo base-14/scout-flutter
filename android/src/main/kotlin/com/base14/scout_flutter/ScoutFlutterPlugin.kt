@@ -79,8 +79,12 @@ class ScoutFlutterPlugin : FlutterPlugin, MethodCallHandler {
                 }
             }
             "getNativeCrashReports" -> {
-                val reports = CrashReporter.getPendingCrashReports()
-                result.success(reports)
+                val keep = call.argument<Boolean>("keep") ?: false
+                result.success(CrashReporter.getPendingCrashReports(keep))
+            }
+            "deleteNativeCrashReports" -> {
+                CrashReporter.deleteCrashReports(call.argument<List<String>>("files") ?: emptyList())
+                result.success(null)
             }
             "getExitInfoReports" -> {
                 val ctx = context

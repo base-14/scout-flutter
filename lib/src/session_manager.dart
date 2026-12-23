@@ -93,11 +93,20 @@ class SessionManager {
        _isSampled = false {
     _sessionId = _generateUuidV4();
     _resolveSampling();
-    _sessionStartTime = _clock();
+    _sessionStartTime = _wholeMillis(_clock());
     _onSessionChanged?.call(_sessionId, _isSampled);
   }
 
   static bool? _noUserSampling() => null;
+
+  /// Millisecond precision, as a session resumed from disk has: otherwise
+  /// `session.start_time` would carry microseconds in a fresh process and
+  /// milliseconds once resumed.
+  static DateTime _wholeMillis(DateTime t) =>
+      DateTime.fromMillisecondsSinceEpoch(
+        t.millisecondsSinceEpoch,
+        isUtc: t.isUtc,
+      );
 
   /// Binds the session to its on-disk record. With [resume] (the default)
   /// a persisted session that is still within its idle and lifetime limits
@@ -259,7 +268,7 @@ class SessionManager {
   void rotateSession() {
     _sessionId = _generateUuidV4();
     _resolveSampling();
-    _sessionStartTime = _clock();
+    _sessionStartTime = _wholeMillis(_clock());
     _onSessionChanged?.call(_sessionId, _isSampled);
     unawaited(_persist());
   }

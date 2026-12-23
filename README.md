@@ -60,7 +60,9 @@ Three categories of crashes:
 
 Breadcrumbs are persisted to disk on every record, so they survive crashes and ship with both `app_crash` and `native_crash` spans.
 
-Android `ApplicationExitInfo` post-mortems are filtered to crash-class reasons only (`anr`, `jvm_crash`, `native_crash`, `low_memory`) — normal exits like the user swiping the app away are never reported as crashes — and each record is reported exactly once via a persisted drain watermark. A JVM death produces two spans: `jvm_exception` (in-process, full stack trace) and `jvm_crash` (OS post-mortem, process facts, no stack — Android retains trace blobs only for ANR/native-crash exits).
+Android `ApplicationExitInfo` post-mortems are filtered to crash-class reasons only (`anr`, `jvm_crash`, `native_crash`, `low_memory`) — normal exits like the user swiping the app away are never reported as crashes — and each record is reported exactly once via a persisted drain watermark. A crash the in-process handler also caught (same process, within a minute) is sent once: the in-process report (`jvm_exception` / `native_signal`, with the stack) gains the exit record's fields, such as `crash.tombstone`.
+
+Crash reports drained at launch are kept on the device until the upload carrying them succeeds, so a launch that dies first sends them again on the next one, with the same `crash.report_id` and the context of the first send.
 
 ## SDK Crash Safety
 

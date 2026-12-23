@@ -147,12 +147,28 @@ class ScoutPlatformChannel {
   /// - `crash_timestamp`: ISO 8601 timestamp
   /// - `crash_thread_name`: thread that crashed
   /// - `crash_stack_trace`: stack trace string
-  static Future<List<Map<String, dynamic>>> getNativeCrashReports() async {
+  ///
+  /// Each report is deleted as it is read, unless [keep] is set (Android):
+  /// then each carries its file name under `scout_file` and stays until
+  /// [deleteNativeCrashReports] removes it.
+  static Future<List<Map<String, dynamic>>> getNativeCrashReports({
+    bool keep = false,
+  }) async {
     final result = await _channel.invokeListMethod<Map>(
       'getNativeCrashReports',
+      keep ? {'keep': true} : null,
     );
     if (result == null) return [];
     return result.map((r) => Map<String, dynamic>.from(r)).toList();
+  }
+
+  /// Android only — deletes the crash reports [files] (their `scout_file`
+  /// names) that [getNativeCrashReports] handed out with `keep`.
+  static Future<void> deleteNativeCrashReports(List<String> files) async {
+    if (files.isEmpty) return;
+    try {
+      await _channel.invokeMethod('deleteNativeCrashReports', {'files': files});
+    } catch (_) {}
   }
 
   /// iOS only — drain MetricKit crash + hang diagnostic payloads that

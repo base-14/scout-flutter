@@ -46,6 +46,73 @@
 - **The Android watchdog's `anr.threads_json` marks a cut stack.** A stack
   longer than 64 frames now ends with a `"..."` entry, as scout-android's
   does.
+- **The crash marker can no longer be corrupted or brought back.** Screen
+  changes, lifecycle changes and the start-up crash check each rewrote
+  `session_marker.json` without waiting for one another, so overlapping
+  writes could leave a file that no longer parsed (the unclean exit was
+  then lost), or put back a marker the check had just removed (a later
+  `app_crash` then carried an old session's start time). The marker is now
+  written one update at a time, to a temporary file renamed over it. The
+  previous process's marker and breadcrumbs are read before anything of
+  this process is written: a screen change, pause or breadcrumb that comes
+  first is held and written with this session's marker. Before, it could
+  overwrite the crashed session's last screen or breadcrumbs, or mark it
+  paused, which hid the crash.
+- **Crash reports are kept until their upload succeeds** (when the plugin
+  exports itself, not when it delegates to scout-android / scout-ios). The
+  next launch deleted a crash file, moved past an exit record and removed
+  the marker as soon as it emitted their spans, which go out on the 30 s
+  export schedule, so a launch that died first lost them. Each report is
+  now saved with the attributes it is sent with (session, breadcrumbs,
+  screen) before its source is deleted, and removed once the upload
+  carrying it succeeds; a later launch sends it again unchanged. The
+  upload is started right after the start-up crash check instead of at
+  the next export tick. A report not sent (sampled out, dropped by
+  `beforeSend`) is not kept; one still unconfirmed after 10 launches is
+  given up.
+  - `crash.report_id` is the same on every send. Exit records and
+    `app_crash` get one too (new, additive): made from the installation,
+    the process and when it died, or the session.
+  - `native_crash` from the crashed process carries that process's last
+    screen as `screen.name`; `app_crash` carries it as `screen.name` too,
+    next to `crash.last_screen`.
+  - The Android JVM crash report now carries `crash.pid`.
+- **Android 11+: one `native_crash` per crash.** A JVM or native crash was
+  sent twice, as the in-process report and as the OS exit record
+  (`jvm_exception` + `jvm_crash`, `native_signal` + `native_crash`). An exit
+  record of the same process dated within a minute of an in-process report
+  is now folded into that report, which keeps its stack and id and gains
+  the record's `crash.tombstone`, `crash.importance`, `crash.exit_status`,
+  memory figures and `crash.death_timestamp_ms`.
+- **`app_crash` `crash.timestamp` is closer to the time of death.** It was
+  the session's last lifecycle change, which could be minutes before the
+  process died. While the app is in the foreground the marker now records
+  every 30 s that the process is alive (and on every screen change), and
+  `crash.timestamp` is the latest of those, the last lifecycle change and
+  the last breadcrumb. It is still the last moment the process was known
+  to be alive, so the death came at or up to about 30 s after it.
+- **Breadcrumb times are UTC** (`"time": "…Z"`). They were local time
+  without a zone.
+- **`session.start_time` always has millisecond precision.** A new
+  session's had microseconds, a resumed one's milliseconds.
+- **Android `crash.app_*_since_last_crash` counters reset after a crash.**
+  They were never reset. A launch that finds a crash report from the
+  previous process now starts them again.
+- **Android NDK crash times have milliseconds.** The native signal handler
+  read the clock with `time()`, so `crash.timestamp` on `native_signal`
+  reports was always `…:SS.000Z`. It now reads `clock_gettime`
+  (async-signal-safe); the format is unchanged.
+- **`debugLogging`: a failed span upload is logged as failed.** The span
+  exporter never throws on a failed upload, so `[scout] export batch: …`
+  said `ok` for a refused or unreachable one. It now logs
+  `FAILED (HTTP 503)` / `FAILED (ClientException)`. Export and retry
+  behaviour are unchanged.
+- **The plugin's Gradle buildscript declares AGP 8.2.2** instead of 8.1.0,
+  which the pinned Kotlin Gradle plugin (2.3.21) rejects. Host apps use
+  their own AGP; nothing else changes.
+- **Android `compileSdk` 36.** The `*_plus` dependencies need it, and AGP 9
+  failed `checkReleaseAarMetadata` with 35. The AAR still asks nothing of
+  the app's `compileSdk` (`minCompileSdk=1`); `minSdk` is unchanged.
 
 ## 0.5.0
 

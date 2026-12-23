@@ -15,12 +15,15 @@ import 'scout_http_client.dart';
 /// Delivery is at-most-once by default (`maxRetries: 0`): retrying an
 /// ambiguous failure (a timeout whose request the collector may already
 /// have ingested) delivers duplicate spans with identical span IDs.
+///
+/// [onExported] is told which spans each accepted (2xx) upload carried.
 class FixedHttpSpanExporter implements SpanExporter {
   final String _endpoint;
   final Map<String, String> _headers;
   final Duration _timeout;
   final int _maxRetries;
   final http.Client _client;
+  final void Function(List<Span> spans)? _onExported;
   bool _isShutdown = false;
 
   FixedHttpSpanExporter({
@@ -30,7 +33,9 @@ class FixedHttpSpanExporter implements SpanExporter {
     int maxRetries = 0,
     Duration idleTimeout = const Duration(seconds: 65),
     http.Client? client,
-  }) : _endpoint =
+    void Function(List<Span> spans)? onExported,
+  }) : _onExported = onExported,
+       _endpoint =
            endpoint.endsWith('/v1/traces')
                ? endpoint
                : '${endpoint.endsWith('/') ? endpoint.substring(0, endpoint.length - 1) : endpoint}/v1/traces',
@@ -40,16 +45,30 @@ class FixedHttpSpanExporter implements SpanExporter {
        _client = client ?? buildScoutHttpClient(idleTimeout: idleTimeout);
 
   @override
-  Future<void> export(List<Span> spans) async {
-    if (_isShutdown || spans.isEmpty) return;
+  Future<void> export(List<Span> spans) => exportWithOutcome(spans);
 
+  /// [export], returning why the upload failed (after the retries), or null
+  /// when it was accepted or there was nothing to send. Failures are still
+  /// never thrown; the outcome is for the debug log.
+  Future<String?> exportWithOutcome(List<Span> spans) async {
+    if (_isShutdown || spans.isEmpty) return null;
+
+    String? failure;
     for (var attempt = 0; attempt <= _maxRetries; attempt++) {
-      if (await _tryExport(spans)) return;
-      if (attempt >= _maxRetries) return;
+      failure = await _tryExport(spans);
+      if (failure == null) {
+        try {
+          _onExported?.call(spans);
+        } catch (_) {}
+        return null;
+      }
+      if (attempt >= _maxRetries) break;
     }
+    return failure;
   }
 
-  Future<bool> _tryExport(List<Span> spans) async {
+  /// Null when the collector accepted the batch, else why not.
+  Future<String?> _tryExport(List<Span> spans) async {
     try {
       final request = OtlpSpanTransformer.transformSpans(spans);
       final headers = Map<String, String>.from(_headers);
@@ -59,9 +78,10 @@ class FixedHttpSpanExporter implements SpanExporter {
       final response = await _client
           .post(Uri.parse(_endpoint), headers: headers, body: bodyBytes)
           .timeout(_timeout);
-      return response.statusCode >= 200 && response.statusCode < 300;
-    } catch (_) {
-      return false;
+      final code = response.statusCode;
+      return code >= 200 && code < 300 ? null : 'HTTP $code';
+    } catch (e) {
+      return e.runtimeType.toString();
     }
   }
 
