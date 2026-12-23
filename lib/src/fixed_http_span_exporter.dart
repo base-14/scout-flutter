@@ -45,21 +45,30 @@ class FixedHttpSpanExporter implements SpanExporter {
        _client = client ?? buildScoutHttpClient(idleTimeout: idleTimeout);
 
   @override
-  Future<void> export(List<Span> spans) async {
-    if (_isShutdown || spans.isEmpty) return;
+  Future<void> export(List<Span> spans) => exportWithOutcome(spans);
 
+  /// [export], returning why the upload failed (after the retries), or null
+  /// when it was accepted or there was nothing to send. Failures are still
+  /// never thrown; the outcome is for the debug log.
+  Future<String?> exportWithOutcome(List<Span> spans) async {
+    if (_isShutdown || spans.isEmpty) return null;
+
+    String? failure;
     for (var attempt = 0; attempt <= _maxRetries; attempt++) {
-      if (await _tryExport(spans)) {
+      failure = await _tryExport(spans);
+      if (failure == null) {
         try {
           _onExported?.call(spans);
         } catch (_) {}
-        return;
+        return null;
       }
-      if (attempt >= _maxRetries) return;
+      if (attempt >= _maxRetries) break;
     }
+    return failure;
   }
 
-  Future<bool> _tryExport(List<Span> spans) async {
+  /// Null when the collector accepted the batch, else why not.
+  Future<String?> _tryExport(List<Span> spans) async {
     try {
       final request = OtlpSpanTransformer.transformSpans(spans);
       final headers = Map<String, String>.from(_headers);
@@ -69,9 +78,10 @@ class FixedHttpSpanExporter implements SpanExporter {
       final response = await _client
           .post(Uri.parse(_endpoint), headers: headers, body: bodyBytes)
           .timeout(_timeout);
-      return response.statusCode >= 200 && response.statusCode < 300;
-    } catch (_) {
-      return false;
+      final code = response.statusCode;
+      return code >= 200 && code < 300 ? null : 'HTTP $code';
+    } catch (e) {
+      return e.runtimeType.toString();
     }
   }
 
