@@ -98,6 +98,18 @@
 - **Android `crash.app_*_since_last_crash` counters reset after a crash.**
   They were never reset. A launch that finds a crash report from the
   previous process now starts them again.
+- **Android NDK crash times have milliseconds.** The native signal handler
+  read the clock with `time()`, so `crash.timestamp` on `native_signal`
+  reports was always `…:SS.000Z`. It now reads `clock_gettime`
+  (async-signal-safe); the format is unchanged.
+- **`debugLogging`: a failed span upload is logged as failed.** The span
+  exporter never throws on a failed upload, so `[scout] export batch: …`
+  said `ok` for a refused or unreachable one. It now logs
+  `FAILED (HTTP 503)` / `FAILED (ClientException)`. Export and retry
+  behaviour are unchanged.
+- **The plugin's Gradle buildscript declares AGP 8.2.2** instead of 8.1.0,
+  which the pinned Kotlin Gradle plugin (2.3.21) rejects. Host apps use
+  their own AGP; nothing else changes.
 - **Android `compileSdk` 36.** The `*_plus` dependencies need it, and AGP 9
   failed `checkReleaseAarMetadata` with 35. The AAR still asks nothing of
   the app's `compileSdk` (`minCompileSdk=1`); `minSdk` is unchanged.
